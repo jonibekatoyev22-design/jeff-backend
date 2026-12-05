@@ -217,6 +217,44 @@ def delete_exception(row_id: int, user: models.User = Depends(auth.require_admin
     return {"ok": True}
 
 
+# ───── R11: per-tenant known charge-type whitelist. Confirming a new type
+# (from a R11_UNRECOGNIZED_CHARGE_TYPE alert) adds it here, so it's
+# recognized from then on — shrinking future noise automatically. ─────
+class ChargeWhitelistIn(BaseModel):
+    section_type: str   # deductions | other_pay
+    charge_label: str
+
+@router.get("/charge-whitelist")
+def list_charge_whitelist(user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(mp.CompanyChargeTypeWhitelist).filter(mp.CompanyChargeTypeWhitelist.tenant_id == _tenant_of(user)).order_by(mp.CompanyChargeTypeWhitelist.section_type, mp.CompanyChargeTypeWhitelist.charge_label).all()
+    return [{"id": r.id, "sectionType": r.section_type, "chargeLabel": r.charge_label, "approvedBy": r.approved_by} for r in rows]
+
+@router.post("/charge-whitelist")
+def add_charge_whitelist(body: ChargeWhitelistIn, user: models.User = Depends(auth.require_admin), db: Session = Depends(get_db)):
+    if body.section_type not in ("deductions", "other_pay", "balances"):
+        raise HTTPException(400, "section_type must be deductions, other_pay, or balances")
+    label = body.charge_label.strip().lower()
+    exists = db.query(mp.CompanyChargeTypeWhitelist).filter(
+        mp.CompanyChargeTypeWhitelist.tenant_id == _tenant_of(user),
+        mp.CompanyChargeTypeWhitelist.section_type == body.section_type,
+        mp.CompanyChargeTypeWhitelist.charge_label == label,
+    ).first()
+    if exists:
+        return {"ok": True, "id": exists.id}
+    row = mp.CompanyChargeTypeWhitelist(tenant_id=_tenant_of(user), section_type=body.section_type, charge_label=label, approved_by=user.id)
+    db.add(row); db.commit(); db.refresh(row)
+    auth.log_audit(db, _tenant_of(user), user.id, "POLICY", f"Approved charge type '{label}' ({body.section_type})")
+    db.commit()
+    return {"ok": True, "id": row.id}
+
+@router.delete("/charge-whitelist/{row_id}")
+def delete_charge_whitelist(row_id: int, user: models.User = Depends(auth.require_admin), db: Session = Depends(get_db)):
+    row = db.query(mp.CompanyChargeTypeWhitelist).filter(mp.CompanyChargeTypeWhitelist.id == row_id, mp.CompanyChargeTypeWhitelist.tenant_id == _tenant_of(user)).first()
+    if not row: raise HTTPException(404, "Not found")
+    db.delete(row); db.commit()
+    return {"ok": True}
+
+
 # ───── Audit alerts (Rule 12) — created later by the Universal Audit Engine (Phase 3);
 # this is the human-review surface: list + resolve, never auto-close. ─────
 class AlertResolveIn(BaseModel):
@@ -246,8 +284,9 @@ def resolve_alert(alert_id: int, body: AlertResolveIn, user: models.User = Depen
     return _alert_out(row)
 
 def _alert_out(r):
-    return {"id": r.id, "statementId": r.statement_id, "driverId": r.driver_id, "ruleCode": r.rule_code,
+    return {"id": r.id, "statementId": r.statement_id, "driverId": r.driver_id, "period": r.period, "ruleCode": r.rule_code,
             "title": r.title, "description": r.description, "expectedValue": r.expected_value, "actualValue": r.actual_value,
-            "severity": r.severity, "status": r.status, "accountantResponse": r.accountant_response,
-            "resolvedBy": r.resolved_by, "createdAt": r.created_at.isoformat() if r.created_at else None,
+            "delta": r.delta, "sourceRefs": r.source_refs, "severity": r.severity, "status": r.status,
+            "accountantResponse": r.accountant_response, "resolvedBy": r.resolved_by,
+            "createdAt": r.created_at.isoformat() if r.created_at else None,
             "resolvedAt": r.resolved_at.isoformat() if r.resolved_at else None}

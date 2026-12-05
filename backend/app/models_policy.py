@@ -90,23 +90,53 @@ class CompanyDriverException(Base):
 
 
 class AuditAlert(Base):
-    """Every rule violation — never auto-explained, only ever closed by a human response (Rule 12)."""
+    """Every rule violation — never auto-explained, only ever closed by a human response (Rule 12).
+    Field shape follows the Knowledge Base v2 §5 alert spec: tenant_id, period,
+    rule_id (rule_code), driver_id, statement_id, charge/balance type is folded
+    into title/description, expected/actual/delta, source_refs, and status."""
     __tablename__ = "audit_alerts"
     id                  = Column(Integer, primary_key=True, autoincrement=True)
     tenant_id           = Column(String, ForeignKey("tenants.id"), nullable=False, index=True)
     statement_id        = Column(String, nullable=False, index=True)
     driver_id           = Column(String, nullable=True, index=True)
+    period              = Column(String, nullable=True)          # the statement's own period (e.g. "2026-11-16..2026-11-22"), for cross-period reporting without re-joining statements
     rule_code           = Column(String, nullable=False)        # e.g. "RULE_02_METHOD_MISMATCH"
     title               = Column(String, nullable=False)
     description         = Column(Text, nullable=True)
     expected_value      = Column(Float, nullable=True)
     actual_value        = Column(Float, nullable=True)
+    delta               = Column(Float, nullable=True)           # actual - expected, precomputed so a report/sort never has to re-derive it
     severity            = Column(String, nullable=False, default="MEDIUM")   # CRITICAL | HIGH | MEDIUM | LOW
     status              = Column(String, nullable=False, default="OPEN")     # OPEN | EXPLAINED | RESOLVED
+    # Knowledge Base §5/§7: every finding must say exactly which uploaded
+    # document/section it came from — a list of {"document": ..., "location": ...}.
+    source_refs         = Column(JSON, nullable=True)
     accountant_response = Column(Text, nullable=True)
     resolved_by         = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at          = Column(DateTime, default=datetime.utcnow)
     resolved_at         = Column(DateTime, nullable=True)
+    # AI-drafted plain-language explanation, generated strictly from this
+    # alert's own expected/actual numbers + the relevant policy row — never a
+    # second opinion on whether the alert is right, and never auto-resolves
+    # it (Rule 12: only a human response ever closes an alert). Purely an
+    # optional reading aid for the accountant reviewing the queue.
+    ai_note             = Column(Text, nullable=True)
+    ai_note_generated_at = Column(DateTime, nullable=True)
+
+
+class CompanyChargeTypeWhitelist(Base):
+    """R11: known Deduction/Other-Pay type labels per tenant. Anything that
+    shows up in a statement and isn't here is a distinct finding needing
+    accountant confirmation — never silently accepted. Confirming a new type
+    adds it here, shrinking future noise automatically (per spec: a standing,
+    recurring check, not a one-off pass)."""
+    __tablename__ = "company_charge_type_whitelist"
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id    = Column(String, ForeignKey("tenants.id"), nullable=False, index=True)
+    section_type = Column(String, nullable=False)   # deductions | other_pay | balances
+    charge_label = Column(String, nullable=False)   # normalized charge name (see audit_engine._charge_name)
+    approved_by  = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at   = Column(DateTime, default=datetime.utcnow)
 
 
 class StatementRawSection(Base):
@@ -116,6 +146,7 @@ class StatementRawSection(Base):
     id              = Column(Integer, primary_key=True, autoincrement=True)
     tenant_id       = Column(String, ForeignKey("tenants.id"), nullable=False, index=True)
     statement_id    = Column(String, nullable=False, index=True)
+    driver_id       = Column(String, nullable=True, index=True)  # plain string, not a real FK yet — drivers live in TenantData.payload (JSON blob), not their own table
     section_type    = Column(String, nullable=False)   # earnings | deductions | other_pay | balances
     raw_text        = Column(Text, nullable=True)
     structured_json = Column(JSON, nullable=True)

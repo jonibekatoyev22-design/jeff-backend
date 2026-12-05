@@ -22,7 +22,8 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app import models, auth
+from app import models, models_policy as mp, auth
+from app.parsers.sections import parse_statement_text, SECTION_TYPES
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -480,4 +481,86 @@ async def import_pdf(file: UploadFile = File(...), user: models.User = Depends(a
         "headers": best_group["headers"], "rows": out_rows,
         "rawTextPreview": "\n".join(text_preview_parts)[:4000],
         "note": f"Extracted {len(out_rows)} row(s) across {sum(1 for pt in pages_tables if pt)} page(s) with matching columns.{extra_note} Please review before saving.",
+    }
+
+
+# ───── Statement Parser Adapter (Rule 11) ─────
+# Takes a statement's raw extracted text (e.g. rawTextPreview from /import/pdf)
+# and splits it into the standard Earnings/Deductions/Other Pay/Balances
+# structure, then persists it to statement_raw_sections so the Audit Engine
+# (Phase 3) never has to re-parse raw text — it only ever reads this structure.
+class ParseSectionsRequest(BaseModel):
+    statement_id: str
+    raw_text: str
+    driver_id: str | None = None
+    gross: float | None = None
+    run_audit: bool = False
+
+
+@router.post("/parse-sections")
+def parse_sections(
+    body: ParseSectionsRequest,
+    user: models.User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
+    parsed = parse_statement_text(body.raw_text)
+    out = parsed.as_dict()
+
+    # Replace any previous parse of this statement (re-upload = re-parse, not append)
+    db.query(mp.StatementRawSection).filter(
+        mp.StatementRawSection.tenant_id == user.tenant_id,
+        mp.StatementRawSection.statement_id == body.statement_id,
+    ).delete()
+    for section_type in SECTION_TYPES:
+        rows = out[section_type]
+        if not rows and not out["unmatched"]:
+            continue
+        db.add(mp.StatementRawSection(
+            tenant_id=user.tenant_id, statement_id=body.statement_id,
+            driver_id=body.driver_id,
+            section_type=section_type, raw_text="\n".join(r["text"] for r in rows),
+            structured_json={"rows": rows, "netPay": out["net_pay"]},
+        ))
+    # The statement's own header metadata (driver/period/pay-to) and each
+    # section's own stated "Total:" line — stored once per statement as a
+    # dedicated row (section_type="header") so the audit engine can cross-
+    # check a computed sum against the carrier's own stated figures without
+    # re-parsing raw text (Rule 4/11: the engine only ever reads this
+    # structure).
+    db.add(mp.StatementRawSection(
+        tenant_id=user.tenant_id, statement_id=body.statement_id,
+        driver_id=body.driver_id, section_type="header", raw_text=None,
+        structured_json={"header": out["header"], "sectionTotals": out["section_totals"]},
+    ))
+    db.commit()
+
+    alerts_out = None
+    if body.run_audit:
+        from app.audit_engine import run_audit_for_statement, generate_ai_notes_for_alerts
+        new_alerts = run_audit_for_statement(db, user.tenant_id, body.statement_id, body.driver_id, body.gross)
+        generate_ai_notes_for_alerts(db, new_alerts)
+        alerts_out = [{
+            "id": a.id, "ruleCode": a.rule_code, "title": a.title, "description": a.description,
+            "expectedValue": a.expected_value, "actualValue": a.actual_value,
+            "severity": a.severity, "status": a.status, "aiNote": a.ai_note,
+        } for a in new_alerts]
+
+    total_found = sum(len(out[s]) for s in SECTION_TYPES)
+    return {
+        "statementId": body.statement_id,
+        "sections": {k: out[k] for k in SECTION_TYPES},
+        "netPay": out["net_pay"],
+        "header": out["header"],
+        "sectionTotals": out["section_totals"],
+        "unmatchedLineCount": len(out["unmatched"]),
+        "unmatchedPreview": out["unmatched"][:20],
+        "alerts": alerts_out,
+        "note": (
+            f"{total_found} line(s) sorted into sections across "
+            f"{sum(1 for s in SECTION_TYPES if out[s])} section(s)."
+            + (f" {len(out['unmatched'])} line(s) before any recognized section header were not classified — "
+               "if this is most of the statement, the section-header wording in this format doesn't match "
+               "what the parser looks for yet and needs a real sample to tune against."
+               if out["unmatched"] else "")
+        ),
     }

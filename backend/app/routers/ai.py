@@ -69,17 +69,23 @@ def _providers():
     return [p for p in [groq, openai_] if p]
 
 
-@router.post("/chat")
-def ai_chat(req: ChatRequest, user: models.User = Depends(auth.get_current_user)):
+def complete(system_prompt: str, user_message: str, *, max_tokens: int = 600, temperature: float = 0.2) -> dict:
+    """Reusable 'ask the configured LLM' call, shared by the /chat endpoint
+    and by anything else in the backend that needs an AI-phrased answer
+    grounded in data it already computed (e.g. the audit engine's suggested
+    explanations). Raises HTTPException on total failure — callers that must
+    degrade gracefully (like the audit engine, which should never block on
+    AI) should catch it themselves rather than let a request fail because the
+    AI step did."""
     providers = _providers()
     if not providers:
         raise HTTPException(503, "AI is not configured yet. Set GROQ_API_KEY or OPENAI_API_KEY in Render → Environment.")
-    if not req.message or not req.message.strip():
+    if not user_message or not user_message.strip():
         raise HTTPException(400, "Empty message")
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT + "\n\nCONTEXT:\n" + (req.context.strip() or "(no data context was provided for this question)")},
-        {"role": "user", "content": req.message.strip()},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_message.strip()},
     ]
 
     from openai import OpenAI
@@ -87,7 +93,7 @@ def ai_chat(req: ChatRequest, user: models.User = Depends(auth.get_current_user)
     for label, client_kwargs, model in providers:
         try:
             client = OpenAI(**client_kwargs)
-            resp = client.chat.completions.create(model=model, messages=messages, temperature=0.2, max_tokens=600)
+            resp = client.chat.completions.create(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens)
             answer = (resp.choices[0].message.content or "").strip()
             if answer:
                 return {"answer": answer, "provider": label}
@@ -97,3 +103,9 @@ def ai_chat(req: ChatRequest, user: models.User = Depends(auth.get_current_user)
             continue  # try the next configured provider, if any
 
     raise HTTPException(502, f"AI request failed on every configured provider ({last_error})")
+
+
+@router.post("/chat")
+def ai_chat(req: ChatRequest, user: models.User = Depends(auth.get_current_user)):
+    full_system = SYSTEM_PROMPT + "\n\nCONTEXT:\n" + (req.context.strip() or "(no data context was provided for this question)")
+    return complete(full_system, req.message)

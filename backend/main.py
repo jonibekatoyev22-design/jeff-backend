@@ -4,7 +4,7 @@ from sqlalchemy import text
 from app.config import settings
 from app.database import engine, Base
 from app import models_policy  # noqa: F401 — registers the Policy-schema tables with Base.metadata
-from app.routers import auth, data, files, ai, policy
+from app.routers import auth, data, files, ai, policy, audit
 
 Base.metadata.create_all(bind=engine)
 
@@ -16,6 +16,12 @@ def _migrate():
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR"))
             conn.execute(text("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE"))
+            conn.execute(text("ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS ai_note TEXT"))
+            conn.execute(text("ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS ai_note_generated_at TIMESTAMP"))
+            conn.execute(text("ALTER TABLE statement_raw_sections ADD COLUMN IF NOT EXISTS driver_id VARCHAR"))
+            conn.execute(text("ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS period VARCHAR"))
+            conn.execute(text("ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS delta FLOAT"))
+            conn.execute(text("ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS source_refs JSON"))
     except Exception:
         pass  # e.g. local sqlite dev DB, which doesn't support IF NOT EXISTS here — harmless
 
@@ -36,6 +42,7 @@ app.include_router(data.router)
 app.include_router(files.router)
 app.include_router(ai.router)
 app.include_router(policy.router)
+app.include_router(audit.router)
 
 @app.get("/")
 def health():
