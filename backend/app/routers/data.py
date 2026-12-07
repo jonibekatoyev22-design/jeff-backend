@@ -6,6 +6,16 @@ from app import models, auth
 
 router = APIRouter(prefix="/api/data", tags=["data"])
 
+def _require_editor(user: models.User):
+    """VIEWER is meant to be read-only everywhere (the frontend hides every Edit/Delete
+    button for it — see AUTH.canEdit() in app.html). That was previously only a UI-level
+    restriction: this endpoint itself accepted a PUT/PATCH from ANY authenticated user,
+    VIEWER included, so a VIEWER could bypass the UI entirely (devtools console, curl,
+    Postman — anything that can send an authenticated request) and still delete or edit
+    data. Enforcing it here closes that gap at the only place that actually matters."""
+    if user.role == "VIEWER":
+        raise HTTPException(status_code=403, detail="Viewers have read-only access")
+
 @router.get("/")
 def get_data(user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     """Get all tenant data for the current user."""
@@ -23,6 +33,7 @@ def save_data(
     db: Session = Depends(get_db),
 ):
     """Save (replace) all tenant data."""
+    _require_editor(user)
     record = db.query(models.TenantData).filter(
         models.TenantData.tenant_id == user.tenant_id
     ).first()
@@ -42,6 +53,7 @@ def patch_data(
     db: Session = Depends(get_db),
 ):
     """Merge patch into existing tenant data (top-level keys only)."""
+    _require_editor(user)
     record = db.query(models.TenantData).filter(
         models.TenantData.tenant_id == user.tenant_id
     ).first()

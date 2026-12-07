@@ -17,8 +17,20 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
-    OPENAI_MODEL: str = "gpt-4o-mini"
-    # Optional override: "groq" or "openai" to force one, instead of auto-preferring Groq.
+    OPENAI_MODEL: str = "gpt-6-luna"  # cheapest current (non-deprecated) OpenAI model; override via env var if needed
+    # LLM.kiwi — another genuinely free (no card) OpenAI-compatible provider,
+    # tried between Groq and OpenAI. See https://llm.kiwi
+    KIWI_API_KEY: str = ""
+    KIWI_MODEL: str = "auto"
+    # Claude (Anthropic) via its official OpenAI-SDK compatibility layer
+    # (base_url points at Anthropic, not OpenAI). Anthropic documents this layer
+    # as meant for testing/evaluation rather than long-term production use, so
+    # it's tried after the free providers, same tier as OpenAI (paid, needs its
+    # own billing at console.anthropic.com). Model: a current Claude model ID.
+    ANTHROPIC_API_KEY: str = ""
+    ANTHROPIC_MODEL: str = "claude-haiku-5-5"
+    # Optional override: "groq", "kiwi", "anthropic" or "openai" to force one,
+    # instead of auto-preferring the free providers.
     AI_PROVIDER: str = ""
 
     @property

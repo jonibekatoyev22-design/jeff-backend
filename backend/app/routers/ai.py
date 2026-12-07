@@ -13,12 +13,15 @@ This keeps the "zero fabrication" rule intact even once a real LLM is in the
 loop — the LLM is a language layer on top of already-computed truth, not a
 second source of truth.
 
-Two providers, one code path: Groq is OpenAI-API-compatible, so both are
-called through the same `openai` client — only `base_url`, the API key, and
-the model name differ. Either or both may be configured; if the preferred
-provider's call fails for any reason, the other configured one is tried
-automatically before giving up, so a single provider outage/rate-limit
-doesn't take the whole chat down.
+Four providers, one code path: Groq, LLM.kiwi, Claude (Anthropic, via its
+official OpenAI-SDK compatibility layer), and OpenAI are all called through
+the same `openai` client — only `base_url`, the API key, and the model name
+differ. Any subset may be configured; if the preferred provider's call fails
+for any reason, the next configured one is tried automatically before giving
+up, so a single provider outage/rate-limit doesn't take the whole chat down.
+Note: Anthropic documents its OpenAI-compatibility layer as intended for
+testing/evaluation rather than long-term production use — it works fine
+here, but isn't Anthropic's recommended integration path for a real product.
 """
 import os
 from fastapi import APIRouter, Depends, HTTPException
@@ -55,18 +58,27 @@ class ChatRequest(BaseModel):
 def _providers():
     """Returns an ordered list of (label, client_kwargs, model) for every
     provider that has a key configured, in the order they should be tried.
-    AI_PROVIDER forces one; otherwise Groq is preferred (it's free)."""
+    AI_PROVIDER forces one; otherwise the two genuinely-free providers (Groq,
+    then LLM.kiwi) are preferred over OpenAI, which is pay-as-you-go."""
     groq_key = settings.GROQ_API_KEY or os.environ.get("GROQ_API_KEY")
+    kiwi_key = settings.KIWI_API_KEY or os.environ.get("KIWI_API_KEY")
+    anthropic_key = settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY")
     openai_key = settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY")
     groq = ("groq", dict(api_key=groq_key, base_url="https://api.groq.com/openai/v1"), settings.GROQ_MODEL) if groq_key else None
+    kiwi = ("kiwi", dict(api_key=kiwi_key, base_url="https://api.llm.kiwi/v1"), settings.KIWI_MODEL) if kiwi_key else None
+    anthropic_ = ("anthropic", dict(api_key=anthropic_key, base_url="https://api.anthropic.com/v1/"), settings.ANTHROPIC_MODEL) if anthropic_key else None
     openai_ = ("openai", dict(api_key=openai_key), settings.OPENAI_MODEL) if openai_key else None
 
     forced = (settings.AI_PROVIDER or "").strip().lower()
     if forced == "groq":
         return [p for p in [groq] if p]
+    if forced == "kiwi":
+        return [p for p in [kiwi] if p]
+    if forced == "anthropic":
+        return [p for p in [anthropic_] if p]
     if forced == "openai":
         return [p for p in [openai_] if p]
-    return [p for p in [groq, openai_] if p]
+    return [p for p in [groq, kiwi, anthropic_, openai_] if p]
 
 
 def complete(system_prompt: str, user_message: str, *, max_tokens: int = 600, temperature: float = 0.2) -> dict:
