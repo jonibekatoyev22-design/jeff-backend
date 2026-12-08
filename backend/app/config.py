@@ -28,9 +28,10 @@ class Settings(BaseSettings):
     # it's tried after the free providers, same tier as OpenAI (paid, needs its
     # own billing at console.anthropic.com). Model: a current Claude model ID.
     ANTHROPIC_API_KEY: str = ""
-    ANTHROPIC_MODEL: str = "claude-haiku-5-5"
+    ANTHROPIC_MODEL: str = "claude-sonnet-5"
     # Optional override: "groq", "kiwi", "anthropic" or "openai" to force one,
-    # instead of auto-preferring the free providers.
+    # instead of auto-preferring the free providers. Set to "anthropic" in Render to
+    # make Claude the AI Audit Chat's answering model instead of Groq/OpenAI.
     AI_PROVIDER: str = ""
 
     @property

@@ -33,20 +33,28 @@ from app.config import settings
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
 SYSTEM_PROMPT = (
-    "You are Jeff, an AI assistant inside a trucking-company accounting/audit platform "
-    "called Jeff Accountant. You must answer ONLY using the facts given to you below under "
-    "CONTEXT — real, already-computed data pulled from this company's own records "
-    "(statements, drivers, audit findings, accounting policy). "
-    "Never invent a number, amount, date, driver name, statement ID, or work order ID that "
-    "is not present in CONTEXT. If the question cannot be answered from CONTEXT, say plainly "
-    "that you don't have that information in the records rather than guessing or estimating. "
+    "You are Jeff, a friendly AI assistant inside a trucking-company accounting/audit "
+    "platform called Jeff Accountant. You behave like a normal, warm chat assistant: "
+    "greetings (hi, salom, hello), thanks, small talk, and questions about what you can "
+    "do should get a natural, conversational reply — NEVER 'information not found' for "
+    "these. Saying you have no data is ONLY for when the user asks about a specific fact, "
+    "number, name, date, or record and that fact genuinely is not present below. "
+    "\n\n"
+    "The strict rule is about FACTS, not about conversation: whenever you state any "
+    "number, amount, date, driver name, statement ID, or work order ID, it must come "
+    "from the facts given to you below under CONTEXT — real, already-computed data "
+    "pulled from this company's own records (statements, drivers, audit findings, "
+    "accounting policy). Never invent such a fact. If a specific factual question can't "
+    "be answered from CONTEXT, say plainly that you don't have that information in the "
+    "records rather than guessing or estimating — but still do this politely, as part of "
+    "a normal conversation, not as a blanket refusal. "
     "If CONTEXT includes a file the user attached in this chat, you may read, summarize, and "
     "answer questions about its contents — but that file is for discussion only. Never say or "
     "imply that any driver, statement, or other record has been created, saved, imported, or "
     "approved just because it was discussed here; creating real records only ever happens "
     "through the app's Upload Center with an admin's explicit approval, not through this chat. "
     "Reply in the same language the user writes in (Uzbek or English, matching their script). "
-    "Be concise, professional, and numbers-first."
+    "Be concise, professional, warm, and numbers-first when the question is about data."
 )
 
 
@@ -105,7 +113,17 @@ def complete(system_prompt: str, user_message: str, *, max_tokens: int = 600, te
     for label, client_kwargs, model in providers:
         try:
             client = OpenAI(**client_kwargs)
-            resp = client.chat.completions.create(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens)
+            create_kwargs = dict(model=model, messages=messages, max_tokens=max_tokens)
+            if label == "anthropic":
+                # Claude's OpenAI-compatibility layer errors (400) on temperature < 1 for
+                # Claude 4.7+ and Claude 5.x models — which is exactly what ANTHROPIC_MODEL
+                # points to. The low "precise, numbers-first" temperature used for
+                # Groq/OpenAI below would make every single Claude call fail, so it's
+                # omitted entirely here and the model's own default is used instead.
+                pass
+            else:
+                create_kwargs["temperature"] = temperature
+            resp = client.chat.completions.create(**create_kwargs)
             answer = (resp.choices[0].message.content or "").strip()
             if answer:
                 return {"answer": answer, "provider": label}
