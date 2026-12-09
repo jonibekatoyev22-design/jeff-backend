@@ -41,6 +41,12 @@ class TenantData(Base):
     __tablename__ = "tenant_data"
     tenant_id  = Column(String, ForeignKey("tenants.id"), primary_key=True)
     payload    = Column(JSON, nullable=False, default=dict)
+    # Bumped by +1 on every successful save. Lets the API detect "someone else
+    # saved this tenant's data since you last loaded it" (two browser tabs, or
+    # two staff members, editing at the same time) instead of silently letting
+    # the second save overwrite the first one's changes with no trace. See
+    # app/routers/data.py's save_data()/patch_data() for how it's used.
+    version    = Column(Integer, nullable=False, default=1)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     tenant     = relationship("Tenant", back_populates="data")
 

@@ -6,7 +6,13 @@ psycopg2-binary==2.9.9
 passlib==1.7.4
 bcrypt==4.0.1
 python-jose[cryptography]==3.3.0
-python-multipart==0.0.7
+# Was pinned at 0.0.7 — that version is vulnerable to CVE-2024-53981 (high
+# severity, CVSS 7.5): a malformed multipart/form-data boundary in a request
+# to any file-upload endpoint (e.g. Upload Center's xlsx/pdf import) can stall
+# the whole ASGI event loop, denial-of-service-ing every tenant on this one
+# process/worker. Fixed upstream in 0.0.18 — pinned there (not the newest
+# release) to stay a minimal, low-risk bump off a known-bad version.
+python-multipart==0.0.18
 pydantic==2.6.1
 pydantic-settings==2.2.1
 openpyxl==3.1.2

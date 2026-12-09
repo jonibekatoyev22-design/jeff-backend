@@ -1,0 +1,4 @@
+# Installed ONLY for running the test suite (tests/) — not needed for the
+# live Render deployment, which installs from requirements.txt alone.
+-r requirements.txt
+pytest==8.3.3

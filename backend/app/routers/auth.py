@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -7,6 +7,7 @@ from datetime import datetime
 from app.config import settings
 from app.database import get_db
 from app import models, auth
+from app.rate_limit import check_rate_limit, record_attempt, clear_attempts
 import uuid
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -36,13 +37,17 @@ class TokenResponse(BaseModel):
 
 # ── Endpoints ────────────────────────────────────────────
 @router.post("/register", response_model=TokenResponse)
-def register(req: RegisterRequest, db: Session = Depends(get_db)):
+def register(req: RegisterRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     """Create a new company (tenant) and its first admin user.
 
     The platform owner's email is auto-approved and logged straight in.
     Everyone else is created with status=PENDING and must be approved by the
     platform owner before they can log in (see /approve below).
     """
+    check_rate_limit(request, extra="register", max_attempts=10, window_seconds=600)
+    record_attempt(request, extra="register")
+    if len(req.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
     email = req.email.strip().lower()
     if db.query(models.User).filter(models.User.email == email).first():
         raise HTTPException(status_code=400, detail="An account with this email already exists")
@@ -96,15 +101,22 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
         return TokenResponse(pending=True)
 
     token = auth.create_access_token({"sub": str(user.id)})
+    auth.set_auth_cookie(response, token)
     return TokenResponse(access_token=token, user=_user_dict(user), tenant=_tenant_dict(tenant))
 
 @router.post("/login", response_model=TokenResponse)
-def login(req: LoginRequest, db: Session = Depends(get_db)):
+def login(req: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     """Login with email + password (JSON body, matches the frontend's fetch call)."""
     email = req.email.strip().lower()
+    # Rate-limit by IP + the email being attempted, so one bad actor can't
+    # brute-force a single account forever, and can't do it faster by
+    # spraying many different emails from the same IP either.
+    check_rate_limit(request, extra=email, max_attempts=8, window_seconds=300)
     user = db.query(models.User).filter(models.User.email == email).first()
     if not user or not auth.verify_password(req.password, user.hashed_password):
+        record_attempt(request, extra=email)
         raise HTTPException(status_code=401, detail="Incorrect email or password")
+    clear_attempts(request, extra=email)
     if user.status == "PENDING":
         raise HTTPException(status_code=403, detail="Your account is pending platform-owner approval. Please wait for approval.")
     if user.status == "REJECTED":
@@ -120,12 +132,24 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
     db.commit()
 
     token = auth.create_access_token({"sub": str(user.id)})
+    auth.set_auth_cookie(response, token)
     return TokenResponse(access_token=token, user=_user_dict(user), tenant=_tenant_dict(tenant))
 
 # Kept for API-doc compatibility / Swagger's "Authorize" button (OAuth2 form login).
 @router.post("/login-form", response_model=TokenResponse, include_in_schema=False)
-def login_form(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    return login(LoginRequest(email=form.username, password=form.password), db)
+def login_form(request: Request, response: Response, form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    return login(LoginRequest(email=form.username, password=form.password), request, response, db)
+
+@router.post("/logout")
+def logout(response: Response):
+    """Clears the httpOnly auth cookie. Stateless JWTs can't be server-side
+    revoked without a blocklist (not worth the complexity here given the
+    short-ish token lifetime), so this is the same practical guarantee the
+    old localStorage-token logout gave: the browser stops presenting
+    credentials. The token itself remains cryptographically valid until it
+    naturally expires, same as before."""
+    auth.clear_auth_cookie(response)
+    return {"ok": True}
 
 @router.get("/me")
 def me(current_user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
@@ -189,6 +213,8 @@ def invite_user(req: InviteRequest, db: Session = Depends(get_db), admin: models
         raise HTTPException(status_code=400, detail="An account with this email already exists")
     if req.role not in ("USER", "COMPANY_ADMIN"):
         raise HTTPException(status_code=400, detail="Invalid role")
+    if len(req.temp_password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
 
     target_tenant_id = admin.tenant_id
     if admin.role == "SUPER_ADMIN" and req.tenantId:

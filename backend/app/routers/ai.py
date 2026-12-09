@@ -23,6 +23,7 @@ Note: Anthropic documents its OpenAI-compatibility layer as intended for
 testing/evaluation rather than long-term production use — it works fine
 here, but isn't Anthropic's recommended integration path for a real product.
 """
+import logging
 import os
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -31,6 +32,7 @@ from app import models, auth
 from app.config import settings
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
+logger = logging.getLogger("jeff.ai")
 
 SYSTEM_PROMPT = (
     "You are Jeff, a friendly AI assistant inside a trucking-company accounting/audit "
@@ -89,7 +91,7 @@ def _providers():
     return [p for p in [groq, kiwi, anthropic_, openai_] if p]
 
 
-def complete(system_prompt: str, user_message: str, *, max_tokens: int = 600, temperature: float = 0.2) -> dict:
+def complete(system_prompt: str, user_message: str, *, max_tokens: int = 2000, temperature: float = 0.2) -> dict:
     """Reusable 'ask the configured LLM' call, shared by the /chat endpoint
     and by anything else in the backend that needs an AI-phrased answer
     grounded in data it already computed (e.g. the audit engine's suggested
@@ -129,10 +131,14 @@ def complete(system_prompt: str, user_message: str, *, max_tokens: int = 600, te
                 return {"answer": answer, "provider": label}
             last_error = f"{label}: empty response"
         except Exception as e:
-            last_error = f"{label}: {e}"
+            # Log the real error server-side only (it can contain internal details —
+            # request params, provider error bodies, etc.) — never hand it back to
+            # the client, who is just an authenticated tenant user, not an operator.
+            logger.warning("AI provider '%s' call failed", label, exc_info=True)
+            last_error = f"{label} failed"
             continue  # try the next configured provider, if any
 
-    raise HTTPException(502, f"AI request failed on every configured provider ({last_error})")
+    raise HTTPException(502, "AI is temporarily unavailable. Please try again in a moment.")
 
 
 @router.post("/chat")

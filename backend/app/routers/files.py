@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -36,16 +36,45 @@ class ExportColumn(BaseModel):
     type: ColType = "text"
 
 
+_MAX_EXPORT_ROWS = 50_000
+
+
 class ExportRequest(BaseModel):
     title: str = "Export"
     columns: list[ExportColumn]
     rows: list[dict[str, Any]]
+
+    @field_validator("rows")
+    @classmethod
+    def _cap_row_count(cls, v):
+        if len(v) > _MAX_EXPORT_ROWS:
+            raise ValueError(f"Too many rows to export (max {_MAX_EXPORT_ROWS:,}).")
+        return v
 
 
 def _safe_filename(title: str) -> str:
     keep = "".join(c if c.isalnum() or c in " _-" else "" for c in title).strip()
     keep = keep.replace(" ", "_") or "export"
     return keep[:80]
+
+
+# Excel/Sheets "formula injection": a text cell whose value starts with one of
+# these characters is interpreted as a formula by the spreadsheet app the
+# moment the file is opened (e.g. =HYPERLINK(...), @SUM(...)). Since export
+# rows can ultimately originate from values typed into an imported carrier
+# PDF/Excel statement (driver name, description, etc.), a malicious or
+# corrupted source file could smuggle a formula into data that later gets
+# re-exported and opened by an admin. Neutralize it by prefixing a single
+# quote, which every major spreadsheet app renders as a literal leading
+# character instead of executing it — same fix on both the Excel and PDF
+# export paths so the two formats never disagree on what's "safe" to write.
+_FORMULA_LEAD_CHARS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _defuse_formula(value: str) -> str:
+    if value and value[0] in _FORMULA_LEAD_CHARS:
+        return "'" + value
+    return value
 
 
 def _is_summable(col_type: ColType) -> bool:
@@ -90,8 +119,8 @@ def _fmt_text(value: Any, col_type: ColType) -> str:
         except (TypeError, ValueError):
             return str(value)
     if col_type == "date":
-        return str(value)
-    return str(value)
+        return _defuse_formula(str(value))
+    return _defuse_formula(str(value))
 
 
 # ───────────────────────── EXPORT: XLSX ─────────────────────────
@@ -163,9 +192,9 @@ def export_xlsx(req: ExportRequest, db: Session = Depends(get_db), user: models.
                     cell.value = parsed
                     cell.number_format = date_fmt
                 else:
-                    cell.value = str(val)
+                    cell.value = _defuse_formula(str(val))
             else:
-                cell.value = str(val)
+                cell.value = _defuse_formula(str(val))
 
     # Totals row — only when at least one summable (number/money) column exists,
     # so every export agrees on a bottom-line sum the same way the PDF does.
@@ -325,6 +354,14 @@ async def import_xlsx(file: UploadFile = File(...), user: models.User = Depends(
         del content  # workbook is already loaded into its own read-only structures; no need to hold the raw bytes too
 
     ws = wb.worksheets[0]
+    # .xlsx is a zip container, so a tiny upload can still unzip into a sheet
+    # with millions of declared rows/cols (a "decompression bomb"), and
+    # read_only iteration would otherwise walk every one of them into memory.
+    # ws.dimensions comes from the sheet's own declared bounds — cheap to
+    # check before we ever call iter_rows — so reject absurd sheets up front
+    # rather than letting the worker OOM trying to materialize them.
+    if (ws.max_row or 0) > 200_000 or (ws.max_column or 0) > 2_000:
+        raise HTTPException(status_code=400, detail="This workbook's sheet is too large to import (row/column limits exceeded).")
     all_rows = list(ws.iter_rows(values_only=True))
 
     # Real-world exports (payroll summaries, carrier reports, etc.) almost never
@@ -422,8 +459,11 @@ async def import_pdf(file: UploadFile = File(...), user: models.User = Depends(a
 
     pages_tables: list[list[list[list]]] = []  # per-page list of tables
     text_preview_parts: list[str] = []
+    _MAX_PDF_PAGES = 150  # a real weekly carrier statement is a handful of pages; this just bounds a pathological upload
     try:
         with pdfplumber.open(io.BytesIO(content)) as pdf:
+            if len(pdf.pages) > _MAX_PDF_PAGES:
+                raise HTTPException(status_code=400, detail=f"This PDF has too many pages to import (max {_MAX_PDF_PAGES}).")
             for page in pdf.pages:
                 pages_tables.append(_extract_tables_for_page(page, strategies))
                 text_preview_parts.append(page.extract_text() or "")
@@ -437,6 +477,8 @@ async def import_pdf(file: UploadFile = File(...), user: models.User = Depends(a
                     page.flush_cache()
                 except Exception:
                     pass
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Could not read this file — is it a valid PDF?")
     finally:
