@@ -16,7 +16,8 @@ import io
 from datetime import datetime, date
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, field_validator
 from sqlalchemy.orm import Session
@@ -24,6 +25,8 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app import models, models_policy as mp, auth
 from app.parsers.sections import parse_statement_text, SECTION_TYPES
+from app import ai_extract
+from app.rate_limit import check_rate_limit, record_attempt
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -524,6 +527,59 @@ async def import_pdf(file: UploadFile = File(...), user: models.User = Depends(a
         "rawTextPreview": "\n".join(text_preview_parts)[:4000],
         "note": f"Extracted {len(out_rows)} row(s) across {sum(1 for pt in pages_tables if pt)} page(s) with matching columns.{extra_note} Please review before saving.",
     }
+
+
+# ───── AI file reader (Claude) ─────
+# For files the grid parsers above can't make sense of (settlement PDFs with
+# the driver/week in a header, reports with title rows, subtotals, several
+# tables per sheet). Returns rows in the same {headers, rows, note} shape as
+# /import/xlsx and /import/pdf, using the field names the frontend's import
+# logic already understands — so everything downstream (driver matching,
+# pending-approval queue, statement-correction review) is unchanged. Nothing
+# is written to the database here.
+
+_AI_IMPORT_MAX_BYTES = 15 * 1024 * 1024
+_AI_IMPORT_PER_HOUR = 40  # per company — bounds API cost if someone loops uploads
+
+
+@router.get("/import/ai/status")
+def import_ai_status(user: models.User = Depends(auth.get_current_user)):
+    return {"configured": ai_extract.is_configured(), "resources": list(ai_extract.RESOURCES.keys())}
+
+
+@router.post("/import/ai")
+async def import_ai(
+    request: Request,
+    resource: str = Form(...),
+    file: UploadFile = File(...),
+    user: models.User = Depends(auth.get_current_user),
+):
+    if resource not in ai_extract.RESOURCES:
+        raise HTTPException(status_code=400, detail="Unknown upload type.")
+    if not ai_extract.is_configured():
+        raise HTTPException(status_code=503, detail="The AI file reader is not configured. Set ANTHROPIC_API_KEY in Render → Environment.")
+    name = (file.filename or "upload").strip()
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    kind = {"pdf": "pdf", "xlsx": "xlsx", "xlsm": "xlsx", "csv": "csv"}.get(ext)
+    if not kind:
+        raise HTTPException(status_code=400, detail="Unsupported file type — use .xlsx, .csv or .pdf.")
+
+    rl_key = f"ai-import:{user.tenant_id}"
+    check_rate_limit(request, extra=rl_key, max_attempts=_AI_IMPORT_PER_HOUR, window_seconds=3600)
+
+    content = await file.read()
+    if len(content) > _AI_IMPORT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="File too large (max 15MB).")
+    if not content:
+        raise HTTPException(status_code=400, detail="This file is empty.")
+
+    record_attempt(request, extra=rl_key)
+    try:
+        return await run_in_threadpool(ai_extract.extract, resource, kind, name, content)
+    except ai_extract.AIExtractError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    finally:
+        del content
 
 
 # ───── Statement Parser Adapter (Rule 11) ─────

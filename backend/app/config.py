@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     # as meant for testing/evaluation rather than long-term production use, so
     # it's tried after the free providers, same tier as OpenAI (paid, needs its
     # own billing at console.anthropic.com). Model: a current Claude model ID.
+    # Also powers the Upload Center's AI file reader (app/ai_extract.py,
+    # POST /api/files/import/ai), called through Anthropic's native Messages
+    # API. Optional: ANTHROPIC_EXTRACT_MODEL env var to use a different model
+    # just for file reading; otherwise ANTHROPIC_MODEL below is used.
     ANTHROPIC_API_KEY: str = ""
     ANTHROPIC_MODEL: str = "claude-sonnet-5"
     # Optional override: "groq", "kiwi", "anthropic" or "openai" to force one,
