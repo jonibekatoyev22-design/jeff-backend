@@ -42,7 +42,9 @@ ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 
 MAX_TEXT_CHARS = 300_000      # spreadsheet/CSV text sent to the model
-MAX_PDF_PAGES = 100           # API limit for a PDF document block
+MAX_PDF_PAGES = 100           # API limit for a single PDF document block
+PDF_CHUNK_PAGES = 80          # page size used when a PDF has to be split and read in parts
+MAX_PDF_PAGES_HARD = 400      # even split reading stops here — ask the user to split the file themselves
 MAX_OUTPUT_TOKENS = 24_000
 REQUEST_TIMEOUT_S = 420.0
 
@@ -119,6 +121,7 @@ RESOURCES: dict[str, dict] = {
             "charge": "Amount charged to the driver as a positive plain number, \"\" if this line is a refund.",
             "refund": "Amount refunded / credited to the driver as a positive plain number, \"\" if this line is a charge.",
             "payment": "Payment method if printed.",
+            "applied_dt": "The leasing company's own accounting/batch code for which statement week this charge or refund was actually applied to, exactly as printed (e.g. \"DT # 57\", \"next batch\") — often in a column literally named something like \"Applied DT #\". \"\" if not printed.",
         },
         "guidance": "One row per charge or refund line. Skip subtotal/total lines.",
     },
@@ -246,6 +249,53 @@ def xlsx_to_text(content: bytes) -> tuple[str, bool]:
     return "".join(parts), truncated
 
 
+def xlsx_sheet_names(content: bytes) -> list[str]:
+    from openpyxl import load_workbook
+
+    try:
+        wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    except Exception:
+        raise AIExtractError("Could not read this file — is it a valid .xlsx workbook?", 400)
+    names = list(wb.sheetnames)
+    wb.close()
+    return names
+
+
+def xlsx_single_sheet_to_text(content: bytes, sheet_name: str) -> tuple[str, bool]:
+    """Same row-to-TSV logic as xlsx_to_text, but for exactly one named sheet —
+    used for a multi-week roster workbook where only the current week matters."""
+    from openpyxl import load_workbook
+
+    try:
+        wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    except Exception:
+        raise AIExtractError("Could not read this file — is it a valid .xlsx workbook?", 400)
+    if sheet_name not in wb.sheetnames:
+        wb.close()
+        raise AIExtractError(f"Sheet '{sheet_name}' not found in this workbook.", 400)
+    ws = wb[sheet_name]
+    if (ws.max_row or 0) > 200_000 or (ws.max_column or 0) > 2_000:
+        wb.close()
+        raise AIExtractError("This workbook's sheet is too large to import (row/column limits exceeded).", 400)
+    parts: list[str] = [f"### Sheet: {ws.title}\n"]
+    total = len(parts[0])
+    truncated = False
+    for row in ws.iter_rows(values_only=True):
+        cells = [_cell_text(v) for v in (row or [])]
+        while cells and cells[-1] == "":
+            cells.pop()
+        if not any(cells):
+            continue
+        line = "\t".join(cells) + "\n"
+        if total + len(line) > MAX_TEXT_CHARS:
+            truncated = True
+            break
+        parts.append(line)
+        total += len(line)
+    wb.close()
+    return "".join(parts), truncated
+
+
 def csv_to_text(content: bytes) -> tuple[str, bool]:
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
@@ -272,6 +322,29 @@ def pdf_page_count(content: bytes) -> int:
             return len(pdf.pages)
     except Exception:
         raise AIExtractError("Could not read this file — is it a valid PDF?", 400)
+
+
+def _extract_raw_pdf_text(content: bytes) -> str:
+    """Local, deterministic text extraction (no AI call, no extra cost) — used
+    only to feed the Statement Parser Adapter (app/parsers/sections.py) with
+    each statement's raw text, independent of whatever rows Claude extracts
+    from the same file. Best-effort: on any failure, callers treat this as
+    "no raw text available" (an empty dict from split_statements_with_ids)
+    rather than failing the whole import over it."""
+    import pdfplumber
+
+    try:
+        with pdfplumber.open(io.BytesIO(content)) as pdf:
+            parts = []
+            for page in pdf.pages:
+                parts.append(page.extract_text() or "")
+                try:
+                    page.flush_cache()
+                except Exception:
+                    pass
+            return "\n".join(parts)
+    except Exception:
+        return ""
 
 
 def build_content(kind: str, content: bytes) -> tuple[list[dict], bool]:
@@ -373,6 +446,71 @@ def call_claude(resource: str, filename: str, blocks: list[dict]) -> dict:
     raise AIExtractError(f"The AI service rejected the request (HTTP {last_status}). Check ANTHROPIC_MODEL in Render → Environment.", 502)
 
 
+def split_pdf(content: bytes, chunk_size: int) -> list[bytes]:
+    """Splits a PDF into consecutive chunks of up to `chunk_size` pages each,
+    returning each chunk as its own standalone PDF's bytes."""
+    from pypdf import PdfReader, PdfWriter
+
+    try:
+        reader = PdfReader(io.BytesIO(content))
+        n = len(reader.pages)
+    except Exception:
+        raise AIExtractError("Could not read this file — is it a valid PDF?", 400)
+    chunks: list[bytes] = []
+    for start in range(0, n, chunk_size):
+        writer = PdfWriter()
+        for p in range(start, min(start + chunk_size, n)):
+            writer.add_page(reader.pages[p])
+        buf = io.BytesIO()
+        writer.write(buf)
+        chunks.append(buf.getvalue())
+    return chunks
+
+
+def extract_pdf_chunked(resource: str, filename: str, content: bytes, total_pages: int) -> dict:
+    """For a PDF over MAX_PDF_PAGES: split it into page-range parts and read
+    each with its own API call, then merge the rows. Each part is read with
+    no knowledge of the others, so a driver's rows that straddle a part
+    boundary could land in different parts — flagged in the merged warnings
+    so the accountant knows to double-check rather than assuming it's clean."""
+    chunks = split_pdf(content, PDF_CHUNK_PAGES)
+    n_chunks = len(chunks)
+    all_rows: list[dict] = []
+    all_warnings: list[str] = []
+    model_used = _model()
+    any_ok = False
+    for i, chunk_bytes in enumerate(chunks, start=1):
+        page_from = (i - 1) * PDF_CHUNK_PAGES + 1
+        page_to = min(i * PDF_CHUNK_PAGES, total_pages)
+        block = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                                  "data": base64.standard_b64encode(chunk_bytes).decode("ascii")}}
+        chunk_filename = f"{filename} (pages {page_from}-{page_to} of {total_pages})"
+        try:
+            result = call_claude(resource, chunk_filename, [block])
+        except AIExtractError as e:
+            all_warnings.append(f"Pages {page_from}-{page_to}: could not be read ({e}).")
+            continue
+        rows, warnings = clean_rows(resource, result["data"])
+        all_rows.extend(rows)
+        all_warnings.extend(f"Pages {page_from}-{page_to}: {w}" for w in warnings)
+        model_used = result["model"]
+        any_ok = True
+    if not any_ok:
+        raise AIExtractError("The AI reader could not process any part of this large PDF.", 502)
+    all_warnings.insert(0,
+        f"This {total_pages}-page PDF was too large for one pass, so it was read in {n_chunks} parts of up to "
+        f"{PDF_CHUNK_PAGES} pages each. If a driver's statement happens to span a part boundary, double-check "
+        "that all of their rows came through.")
+    headers = list(RESOURCES[resource]["fields"].keys())
+    note = f"Claude read this {total_pages}-page file in {n_chunks} parts and found {len(all_rows)} row(s)."
+    return {
+        "headers": headers,
+        "rows": all_rows,
+        "note": note,
+        "ai": {"used": True, "model": model_used, "warnings": all_warnings[:40], "truncated": False, "chunked": n_chunks},
+    }
+
+
 def clean_rows(resource: str, data: dict) -> tuple[list[dict], list[str]]:
     """Keep only known fields, coerce everything to trimmed strings, drop
     rows that came back completely empty."""
@@ -397,11 +535,59 @@ def extract(resource: str, kind: str, filename: str, content: bytes) -> dict:
         raise AIExtractError("Unknown upload type.", 400)
     if not is_configured():
         raise AIExtractError("The AI file reader is not configured. Set ANTHROPIC_API_KEY in Render → Environment.", 503)
-    blocks, truncated = build_content(kind, content)
+    # Local, deterministic — runs regardless of what the AI call below does,
+    # so a statement's Balances/Deductions/Other Pay sections are available to
+    # the Universal Audit Engine (app/audit_engine.py) even though the AI
+    # reader itself only produces load/deduction/other_pay ROWS, not a
+    # Balances concept. Keyed by the statement's own printed Settlement ID —
+    # a statement with no such ID printed just won't have an entry here.
+    raw_text_by_stmt: dict[str, str] = {}
+    if kind == "pdf" and resource == "statements":
+        from app.parsers.sections import split_statements_with_ids
+        raw_text_by_stmt = split_statements_with_ids(_extract_raw_pdf_text(content))
+    if kind == "pdf":
+        pages = pdf_page_count(content)
+        if pages > MAX_PDF_PAGES_HARD:
+            raise AIExtractError(
+                f"This PDF has {pages} pages — that's too large even for the multi-part reader "
+                f"(cap {MAX_PDF_PAGES_HARD}). Please split it into smaller files and upload them separately.", 400)
+        if pages > MAX_PDF_PAGES:
+            result = extract_pdf_chunked(resource, filename, content, pages)
+            result["rawTextByStatement"] = raw_text_by_stmt
+            return result
+    # A "company drivers" workbook is a CURRENT roster, not history — if the
+    # file has one tab per week (common for a running weekly archive), every
+    # old tab is noise that pushes the whole request past what one pass can
+    # reliably transcribe (the model will quietly give up partway through and
+    # call it "a representative sample" instead of erroring — worse than a
+    # clean failure because nothing LOOKS wrong). Only the most recent sheet
+    # (assumed to be the first tab — the common convention for these trackers)
+    # is sent; the rest are intentionally skipped, not silently thinned out.
+    sheet_note = None
+    if kind == "xlsx" and resource == "company_drivers":
+        sheets = xlsx_sheet_names(content)
+        if len(sheets) > 1:
+            target = sheets[0]
+            text, truncated = xlsx_single_sheet_to_text(content, target)
+            if not text.strip():
+                raise AIExtractError("This file is empty.", 400)
+            blocks = [{"type": "text", "text": "<file_contents format=\"tab-separated\">\n" + text + "\n</file_contents>"}]
+            sheet_note = (
+                f"This workbook has {len(sheets)} sheets (one per week) — only the most recent one, "
+                f"'{target}', was read, since Company Drivers import is for the CURRENT roster, not history. "
+                f"The other {len(sheets)-1} sheet(s) were not read. If '{target}' isn't actually the latest week, "
+                "save just that sheet as its own file and upload it instead."
+            )
+        else:
+            blocks, truncated = build_content(kind, content)
+    else:
+        blocks, truncated = build_content(kind, content)
     result = call_claude(resource, filename, blocks)
     rows, warnings = clean_rows(resource, result["data"])
     if truncated:
         warnings.insert(0, "This file was very large — only the first part was read. Split it and upload the rest separately.")
+    if sheet_note:
+        warnings.insert(0, sheet_note)
     headers = list(RESOURCES[resource]["fields"].keys())
     note = f"Claude read this file and found {len(rows)} row(s)."
     if warnings:
@@ -411,4 +597,5 @@ def extract(resource: str, kind: str, filename: str, content: bytes) -> dict:
         "rows": rows,
         "note": note,
         "ai": {"used": True, "model": result["model"], "warnings": warnings, "truncated": truncated},
+        "rawTextByStatement": raw_text_by_stmt,
     }

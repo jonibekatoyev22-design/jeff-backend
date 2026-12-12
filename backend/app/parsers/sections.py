@@ -62,9 +62,25 @@ _HEADER_KEYWORDS = {
     "toll_log": ["toll transactions"],
 }
 
-_AMOUNT_RE = re.compile(r"\(?-?\$?\s?([\d,]+\.\d{2})\)?\s*$")
+# Amount is normally the very last thing on a data line — EXCEPT in the
+# Balances section, whose columns are Description | Total amount | Note, so a
+# real row like "(L) Escrow   ($1,000.00)   Escrow" has free text (the Note)
+# AFTER the amount. The optional trailing group here allows that short
+# alpha-only note without breaking the "amount is the last NUMBER on the
+# line" assumption the rest of the module (and the Deductions/Other Pay rows,
+# which have no such trailing column) relies on — a second dollar figure
+# earlier on the same line (e.g. a Rate column) still can't match here
+# because it isn't immediately followed by only alpha text/whitespace to the
+# end of the line.
+_AMOUNT_RE = re.compile(r"\(?-?\$?\s?([\d,]+\.\d{2})\)?\s*(?:[A-Za-z][A-Za-z .]{0,40})?\s*$")
 _NET_PAY_RE = re.compile(r"^\s*net\s*pay\b", re.IGNORECASE)
 _TOTAL_ROW_RE = re.compile(r"^\s*total\s*:?\s*", re.IGNORECASE)
+# Vendor/export boilerplate that can appear between the last real content of
+# one statement and the next (or at the very end of the file) — never a data
+# row, never part of a wrapped description, so it's dropped outright rather
+# than buffered (buffering it used to glue it onto whatever row came before,
+# corrupting that row's amount — see test_sections.py).
+_NOISE_LINE_RE = re.compile(r"^\s*powered\s+by\b", re.IGNORECASE)
 
 # The table's own column-header row, immediately under a section header (e.g.
 # "Deduction type  Date  Description  Quantity  Rate  Total amount"). It has
@@ -76,6 +92,13 @@ _TOTAL_ROW_RE = re.compile(r"^\s*total\s*:?\s*", re.IGNORECASE)
 _COLUMN_HEADER_MARKERS = (
     "trip id", "deduction type", "other pay date description",
     "description total amount note", "loaded rate", "load gross", "pu del",
+    # Shorter variant of the Deductions/Other Pay column header seen without a
+    # Balances-style Note column (e.g. a plain "Description   Total amount").
+    # Matched as its own exact-ish marker (not merely a substring of the
+    # "...note" marker above) so a real data row that happens to start with
+    # the word "Description" is never mistaken for this header — real charge
+    # labels don't start that way, so this is safe.
+    "description total amount",
 )
 
 
@@ -155,13 +178,23 @@ _HEADER_FIELD_PATTERNS = {
     "check_date": r"Check Date:\s*(\S+)",
     "pay_to": r"Pay to:\s*([^\n]+)",
 }
+# Real statements indent this summary block ("  Earnings:   $4,730.00  Pay
+# to:   BTK TRANSPORT LLC") and, because pdftotext -layout lays side-by-side
+# columns out on one physical line, the Earnings/Reimbursements lines often
+# carry the unrelated "Pay to: ..." text right after the amount. The old
+# `^Earnings:...$` form required BOTH no leading indent AND nothing after the
+# amount, so it silently matched nothing on a real statement — leading
+# whitespace is now allowed and the end anchor is dropped (the number right
+# after the label is taken regardless of what follows on the line).
 _HEADER_AMOUNT_PATTERNS = {
-    "earnings": r"^Earnings:\s*\$?\(?-?([\d,]+\.\d{2})\)?\s*$",
-    "advances": r"^Advances:\s*\$?\(?-?([\d,]+\.\d{2})\)?\s*$",
-    "reimbursements": r"^Reimbursements:\s*\$?\(?-?([\d,]+\.\d{2})\)?\s*$",
-    "deductions": r"^Deductions:\s*\$?\(?-?([\d,]+\.\d{2})\)?\s*$",
-    "other_pay": r"^Other pay:\s*\$?\(?-?([\d,]+\.\d{2})\)?\s*$",
-    "net_pay": r"^Net Pay:\s*\$?\(?-?([\d,]+\.\d{2})\)?\s*$",
+    # Negative figures print as "($4,846.66)" — parenthesis BEFORE the dollar
+    # sign — not "$(...)"; the pattern order has to match that.
+    "earnings": r"^\s*Earnings:\s*\(?\$?-?([\d,]+\.\d{2})\)?",
+    "advances": r"^\s*Advances:\s*\(?\$?-?([\d,]+\.\d{2})\)?",
+    "reimbursements": r"^\s*Reimbursements:\s*\(?\$?-?([\d,]+\.\d{2})\)?",
+    "deductions": r"^\s*Deductions:\s*\(?\$?-?([\d,]+\.\d{2})\)?",
+    "other_pay": r"^\s*Other pay:\s*\(?\$?-?([\d,]+\.\d{2})\)?",
+    "net_pay": r"^\s*Net Pay:\s*\(?\$?-?([\d,]+\.\d{2})\)?",
 }
 
 
@@ -192,6 +225,60 @@ def parse_statement_header(raw_text: str) -> dict:
         if s and "Statement Date" not in s and not re.match(r"^\d", s):
             out["company_name"] = s
             break
+    return out
+
+
+# A real weekly upload is almost always a BATCH file — one PDF/export
+# covering every driver, not one statement per file. parse_statement_text()
+# above only ever reads ONE statement's worth of text at a time (it has no
+# concept of "this statement ended, a new one started"), so a combined export
+# has to be split into one raw-text chunk per statement BEFORE it reaches
+# that function.
+#
+# The boundary is each statement's "Statement Date:" line, NOT its
+# "Settlement:" line a few lines further down. On a real export, pdftotext
+# -layout puts the company letterhead and "Statement Date:" on the very
+# first physical line of each statement block (side-by-side columns
+# flattened onto one line); "Settlement:" only appears several lines later,
+# after the letterhead/address/title block. Splitting at "Settlement:"
+# instead would leave that entire letterhead block (plus the PREVIOUS
+# statement's trailing noise, e.g. "Powered by datatruck.io") stuck onto the
+# tail of the wrong chunk, where it can get glued onto that chunk's last
+# parsed row (see test_sections.py — this is what originally corrupted the
+# last Balances row's amount). The statement_id itself is still pulled from
+# "Settlement:" by parse_statement_header() once each chunk is isolated, via
+# split_statements_with_ids() below.
+_STATEMENT_BOUNDARY_RE = re.compile(r"^.*Statement Date:\s*\S+.*$", re.IGNORECASE | re.MULTILINE)
+
+
+def split_statements_by_header(full_text: str) -> list[str]:
+    """Splits a combined multi-statement export into one raw-text chunk per
+    statement. If no "Statement Date:" line is found anywhere (a
+    single-statement file, or a carrier format that doesn't print this
+    label), the whole text is returned as one chunk — today's
+    single-statement behavior, unchanged."""
+    text = full_text or ""
+    matches = list(_STATEMENT_BOUNDARY_RE.finditer(text))
+    if not matches:
+        return [text] if text.strip() else []
+    chunks = []
+    for i, m in enumerate(matches):
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        chunks.append(text[start:end])
+    return chunks
+
+
+def split_statements_with_ids(full_text: str) -> dict[str, str]:
+    """Returns {statement_id: raw_text_chunk} for every statement recognized
+    in a combined export. A chunk whose "Settlement:" line couldn't be parsed
+    into a statement_id is skipped — there's no reliable way to match it to a
+    specific statement record, so it's left out rather than guessed."""
+    out: dict[str, str] = {}
+    for chunk in split_statements_by_header(full_text):
+        sid = parse_statement_header(chunk).get("statement_id")
+        if sid:
+            out[sid] = chunk
     return out
 
 
@@ -227,6 +314,9 @@ def parse_statement_text(raw_text: str) -> ParsedSections:
         line = raw_line.rstrip()
         if not line.strip():
             continue
+
+        if _NOISE_LINE_RE.match(line):
+            continue  # vendor boilerplate (e.g. "Powered by datatruck.io") — never buffered, never a row
 
         header = _match_header(line)
         if header:
