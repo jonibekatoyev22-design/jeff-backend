@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import models, models_policy as mp, auth
+from app import models, auth
 from app.database import get_db
 from app.audit_engine import run_audit_for_statement, generate_ai_notes_for_alerts, non_escrow_balance_rollup
 
@@ -63,73 +63,3 @@ def balance_rollup(
         "rows": rows,
         "grandTotal": round(sum(r["totalNonEscrowBalance"] for r in rows), 2),
     }
-
-
-_ESCROW_KEYWORDS = ("escrow",)
-
-
-def _escrow_amount(section: mp.StatementRawSection) -> float | None:
-    for row in (section.structured_json or {}).get("rows", []):
-        text = (row.get("text") or "").lower()
-        if row.get("amount") is not None and any(kw in text for kw in _ESCROW_KEYWORDS):
-            return row["amount"]
-    return None
-
-
-@router.get("/driver-balances")
-def driver_balances(
-    user: models.User = Depends(auth.get_current_user),
-    db: Session = Depends(get_db),
-):
-    """The actual "Driver Balances" page deliverable: per driver, the latest
-    known Escrow balance (with its prior value, for a one-step trend) and the
-    running non-escrow balance total (R10's rollup) — plus how many OPEN
-    audit alerts currently flag that driver's balances (R6 escrow trend,
-    R10 negative-sign), so an accountant sees at a glance who has an
-    unexplained week-over-week change, without opening every statement.
-    Every number here comes straight from StatementRawSection/AuditAlert —
-    nothing is computed or estimated beyond what's already stored there."""
-    sections = db.query(mp.StatementRawSection).filter(
-        mp.StatementRawSection.tenant_id == user.tenant_id,
-        mp.StatementRawSection.section_type == "balances",
-    ).order_by(mp.StatementRawSection.created_at.desc()).all()
-
-    by_driver: dict[str, list[mp.StatementRawSection]] = {}
-    for s in sections:
-        key = s.driver_id or s.statement_id
-        by_driver.setdefault(key, []).append(s)  # already newest-first
-
-    non_escrow_totals = {r["driverId"]: r["totalNonEscrowBalance"] for r in non_escrow_balance_rollup(db, user.tenant_id)}
-
-    open_alert_counts: dict[str, int] = {}
-    alert_rows = db.query(mp.AuditAlert).filter(
-        mp.AuditAlert.tenant_id == user.tenant_id,
-        mp.AuditAlert.status == "OPEN",
-        mp.AuditAlert.rule_code.in_(["R6_ESCROW_TREND", "R10_NEGATIVE_BALANCE_SIGN"]),
-    ).all()
-    for a in alert_rows:
-        key = a.driver_id or a.statement_id
-        open_alert_counts[key] = open_alert_counts.get(key, 0) + 1
-
-    out = []
-    for driver_id, driver_sections in by_driver.items():
-        latest = driver_sections[0]
-        latest_escrow = _escrow_amount(latest)
-        prior_escrow = None
-        for s in driver_sections[1:]:
-            e = _escrow_amount(s)
-            if e is not None:
-                prior_escrow = e
-                break
-        escrow_delta = round(latest_escrow - prior_escrow, 2) if latest_escrow is not None and prior_escrow is not None else None
-        out.append({
-            "driverId": driver_id,
-            "latestStatementId": latest.statement_id,
-            "escrowBalance": latest_escrow,
-            "priorEscrowBalance": prior_escrow,
-            "escrowDelta": escrow_delta,
-            "nonEscrowBalanceTotal": non_escrow_totals.get(driver_id, 0),
-            "openAlertCount": open_alert_counts.get(driver_id, 0),
-        })
-    out.sort(key=lambda r: (-r["openAlertCount"], r["driverId"]))
-    return {"rows": out}

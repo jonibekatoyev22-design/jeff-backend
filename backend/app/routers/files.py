@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import models, models_policy as mp, auth
-from app.parsers.sections import parse_statement_text, split_statements_with_ids, SECTION_TYPES
+from app.parsers.sections import parse_statement_text, SECTION_TYPES
 from app import ai_extract
 from app.rate_limit import check_rate_limit, record_attempt
 
@@ -487,21 +487,11 @@ async def import_pdf(file: UploadFile = File(...), user: models.User = Depends(a
     finally:
         del content
 
-    # rawTextPreview is a short, truncated snippet shown to the person when no
-    # table was found. rawTextByStatement is separate and untruncated — one
-    # chunk per statement, keyed by its own printed Settlement ID, used to
-    # feed the Statement Parser Adapter (parse_statement_text) so Balances/
-    # Deductions/Other Pay sections make it into the Universal Audit Engine
-    # regardless of whether the grid-table extraction below found anything.
-    full_text = "\n".join(text_preview_parts)
-    raw_text_by_stmt = split_statements_with_ids(full_text)
-
     all_tables = [t for page_tables in pages_tables for t in page_tables]
     if not all_tables:
         return {
             "headers": [], "rows": [],
-            "rawTextPreview": full_text[:4000],
-            "rawTextByStatement": raw_text_by_stmt,
+            "rawTextPreview": "\n".join(text_preview_parts)[:4000],
             "note": "No structured table detected in this PDF, even after trying both ruled-line and text-alignment extraction. Review the raw text preview and enter data manually, or try a cleaner export from the carrier portal.",
         }
 
@@ -534,8 +524,7 @@ async def import_pdf(file: UploadFile = File(...), user: models.User = Depends(a
 
     return {
         "headers": best_group["headers"], "rows": out_rows,
-        "rawTextPreview": full_text[:4000],
-        "rawTextByStatement": raw_text_by_stmt,
+        "rawTextPreview": "\n".join(text_preview_parts)[:4000],
         "note": f"Extracted {len(out_rows)} row(s) across {sum(1 for pt in pages_tables if pt)} page(s) with matching columns.{extra_note} Please review before saving.",
     }
 

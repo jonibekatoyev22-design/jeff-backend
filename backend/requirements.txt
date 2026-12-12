@@ -18,7 +18,6 @@ pydantic-settings==2.2.1
 openpyxl==3.1.2
 reportlab==4.1.0
 pdfplumber==0.11.4
-pypdf==5.1.0  # splits an oversized PDF into page-range parts for ai_extract.py's chunked reader
 openai==1.54.4
 # Pinned: httpx 0.28+ dropped the `proxies` argument that openai==1.54.4's
 # internal client still passes, causing "Client.__init__() got an unexpected
