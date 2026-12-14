@@ -188,6 +188,29 @@ def test_split_statements_with_ids_keys_by_real_statement_id():
     assert "JOHN DOE" in by_id["ST-009171"]
 
 
+def test_statement_id_matches_despite_tt_ligature_glyph():
+    # Real-world regression (Uni Trans LLC statements, Dec 2026): that
+    # carrier's PDF embeds a subsetted font where the "tt" pair in
+    # "Settlement:" is collapsed into one ligature glyph that pdfplumber/
+    # pdftotext extract as a private-use-area Unicode codepoint, so the raw
+    # text never contains a literal "Settlement:" substring. Before this was
+    # handled, split_statements_with_ids silently returned {} for every one
+    # of that carrier's statements even though the text layer was otherwise
+    # perfectly readable (and even though "Statement Date:" — no "tt" in it —
+    # matched fine, so the chunk boundaries were found, just not the ID).
+    ligature_raw = (
+        "Uni Trans LLC Statement Date: 12/4/2026\n"
+        "Period Start: 11/23/2026\nPeriod End: 11/29/2026\nCheck Date: 12/6/2026\n"
+        "Driver Pay Selement\n"
+        "Selement: ST-009230 Batch ID: SB-000273 Driver: UNIT 4065 ABDURASHID YAKUBOV Unit Number: None\n"
+        "Net Pay: $1,458.00\n"
+    )
+    header = parse_statement_header(ligature_raw)
+    assert header["statement_id"] == "ST-009230"
+    by_id = split_statements_with_ids(ligature_raw)
+    assert set(by_id.keys()) == {"ST-009230"}
+
+
 def test_split_with_no_statement_date_line_falls_back_to_one_chunk():
     text = "Just rows of data, no header fields printed anywhere in this file.\nRow 1\nRow 2"
     chunks = split_statements_by_header(text)

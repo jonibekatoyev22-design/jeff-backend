@@ -10,6 +10,20 @@ from app.routers import auth, data, files, ai, policy, audit
 logger = logging.getLogger("jeff.migrate")
 logging.basicConfig(level=logging.INFO)
 
+# Fail fast instead of silently signing every JWT with a publicly-known
+# string. SECRET_KEY has a "change-me" default (app/config.py) so local dev
+# works with zero setup — but if that default ever reached production
+# un-overridden, anyone could forge a valid auth token for any user_id,
+# including SUPER_ADMIN (the platform owner), with no credentials at all.
+# This check costs nothing and turns that into a boot-time crash (visible
+# immediately in Render's logs) instead of a silent, invisible vulnerability.
+if settings.SECRET_KEY == "change-me":  # noqa: S105 — comparing against the known-insecure default, not a real secret
+    raise RuntimeError(
+        "SECRET_KEY is still the default ('change-me'). Set a real, random SECRET_KEY "
+        "in Render → Environment before starting this service — this is required for "
+        "auth tokens to be unforgeable. Refusing to start with the default."
+    )
+
 Base.metadata.create_all(bind=engine)
 
 # Lightweight, idempotent column migration — there's no Alembic here, and
