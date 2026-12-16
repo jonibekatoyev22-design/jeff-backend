@@ -248,6 +248,7 @@ def export_pdf(req: ExportRequest, db: Session = Depends(get_db), user: models.U
         from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
     except ImportError:
         raise HTTPException(status_code=501, detail="PDF export is not available on the server yet.")
+    from xml.sax.saxutils import escape as _xesc
 
     tenant = db.query(models.Tenant).filter(models.Tenant.id == user.tenant_id).first()
     company = tenant.name if tenant else "Jeff Accountant"
@@ -259,15 +260,35 @@ def export_pdf(req: ExportRequest, db: Session = Depends(get_db), user: models.U
         leftMargin=0.4 * inch, rightMargin=0.4 * inch, topMargin=0.5 * inch, bottomMargin=0.5 * inch,
     )
     styles = getSampleStyleSheet()
-    cell_style = styles["BodyText"]
-    cell_style.fontSize = 7.5
-    cell_style.leading = 9
+    # Every data/header/total cell is rendered as a Paragraph (not a bare string).
+    # reportlab's Table does NOT word-wrap plain-string cell content — a value
+    # longer than its column simply overflows past the column boundary and
+    # overlaps whatever is in the next column (this is exactly the garbled,
+    # overlapping-text PDF a real export produced: Title/Description text
+    # running into Driver/Source). Paragraph is the flowable that actually
+    # wraps text to the column width, so it's the fix — not a cosmetic choice.
+    # Table style commands that affect text (FONTSIZE/TEXTCOLOR/FONTNAME/ALIGN)
+    # are ignored by reportlab for cells holding a Flowable like Paragraph, so
+    # every visual attribute a cell needs (size, color, bold, alignment) has to
+    # live on that cell's own ParagraphStyle instead of the TableStyle below.
+    cell_style = ParagraphStyle("cell", parent=styles["BodyText"], fontSize=7.5, leading=9)
+    cell_style_r = ParagraphStyle("cell_r", parent=cell_style, alignment=TA_RIGHT)
+    header_style = ParagraphStyle("header", parent=styles["BodyText"], fontSize=8, leading=10, textColor=colors.white)
+    header_style_r = ParagraphStyle("header_r", parent=header_style, alignment=TA_RIGHT)
+    total_style = ParagraphStyle("total", parent=cell_style, fontName="Helvetica-Bold")
+    total_style_r = ParagraphStyle("total_r", parent=total_style, alignment=TA_RIGHT)
     company_style = ParagraphStyle("company", parent=styles["Normal"], fontSize=10, textColor=colors.HexColor("#6B7280"))
 
-    header = [col.label for col in req.columns]
+    def _cell(text, right, style, right_style):
+        return Paragraph(_xesc(str(text)) if text not in (None, "") else "&nbsp;", right_style if right else style)
+
+    header = [_cell(col.label, col.type in ("money", "number", "percent"), header_style, header_style_r) for col in req.columns]
     data_rows = [header]
     for row in req.rows:
-        data_rows.append([_fmt_text(row.get(col.key), col.type) for col in req.columns])
+        data_rows.append([
+            _cell(_fmt_text(row.get(col.key), col.type), col.type in ("money", "number", "percent"), cell_style, cell_style_r)
+            for col in req.columns
+        ])
 
     has_totals = req.rows and any(_is_summable(c.type) for c in req.columns)
     if has_totals:
@@ -275,13 +296,14 @@ def export_pdf(req: ExportRequest, db: Session = Depends(get_db), user: models.U
         wrote_label = False
         for col in req.columns:
             total = _column_total(req.rows, col) if _is_summable(col.type) else None
+            is_num = col.type in ("money", "number", "percent")
             if total is not None:
-                total_row_vals.append(_fmt_text(total, col.type))
+                total_row_vals.append(_cell(_fmt_text(total, col.type), is_num, total_style, total_style_r))
             elif not wrote_label:
-                total_row_vals.append("TOTAL")
+                total_row_vals.append(_cell("TOTAL", False, total_style, total_style_r))
                 wrote_label = True
             else:
-                total_row_vals.append("")
+                total_row_vals.append(_cell("", False, total_style, total_style_r))
         data_rows.append(total_row_vals)
 
     # Weight column widths by label length instead of splitting the page evenly,
@@ -313,8 +335,11 @@ def export_pdf(req: ExportRequest, db: Session = Depends(get_db), user: models.U
     table.setStyle(TableStyle(style_cmds))
 
     elements = [
-        Paragraph(company, company_style),
-        Paragraph(f"<b>{req.title}</b>", styles["Title"]),
+        # company/title come from tenant data (company name, page title) and go through
+        # Paragraph's own mini-XML parser — escaped for the same reason the cells are:
+        # an unescaped "&" or "<" in a company name would otherwise break PDF generation.
+        Paragraph(_xesc(company), company_style),
+        Paragraph(f"<b>{_xesc(req.title)}</b>", styles["Title"]),
         Paragraph(f"Generated {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')} · {len(req.rows)} row{'s' if len(req.rows)!=1 else ''}", styles["Normal"]),
         Spacer(1, 12),
         table,

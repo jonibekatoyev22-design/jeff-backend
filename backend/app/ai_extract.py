@@ -30,6 +30,7 @@ import io
 import json
 import logging
 import os
+import time
 from datetime import date, datetime
 
 import httpx
@@ -425,13 +426,30 @@ def call_claude(resource: str, filename: str, blocks: list[dict]) -> dict:
     ]
     last_status = None
     for payload in attempts:
-        try:
-            resp = _post(payload)
-        except httpx.TimeoutException:
-            raise AIExtractError("The AI reader took too long on this file. Try a smaller file (fewer pages/rows).", 504)
-        except httpx.HTTPError:
-            logger.warning("Anthropic request failed", exc_info=True)
-            raise AIExtractError("Could not reach the AI service. Please try again in a moment.", 502)
+        # Transient-failure retry: a large PDF is read in several sequential
+        # chunk requests (extract_pdf_chunked), each a big payload — hitting
+        # the account's per-minute rate limit or a momentary 5xx on ONE chunk
+        # used to permanently fail that chunk with no retry at all, and if
+        # several chunks land close together (the normal case for a 100+
+        # page statement), the whole import could fail end to end even
+        # though the very next attempt, seconds later, would have worked.
+        # Retry transient statuses in place, with backoff, before falling
+        # through to the existing (still user-visible) error handling below.
+        resp = None
+        for retry_attempt in range(3):
+            try:
+                resp = _post(payload)
+            except httpx.TimeoutException:
+                raise AIExtractError("The AI reader took too long on this file. Try a smaller file (fewer pages/rows).", 504)
+            except httpx.HTTPError:
+                logger.warning("Anthropic request failed", exc_info=True)
+                raise AIExtractError("Could not reach the AI service. Please try again in a moment.", 502)
+            if resp.status_code in (429, 500, 502, 503, 529) and retry_attempt < 2:
+                wait_s = (3, 8)[retry_attempt]
+                logger.warning("Anthropic %s (transient — retrying in %ss, attempt %s/3)", resp.status_code, wait_s, retry_attempt + 2)
+                time.sleep(wait_s)
+                continue
+            break
         last_status = resp.status_code
         if resp.status_code == 400:
             logger.warning("Anthropic 400 (will retry simpler request): %s", resp.text[:500])
@@ -462,6 +480,60 @@ def call_claude(resource: str, filename: str, blocks: list[dict]) -> dict:
         return {"data": data, "model": body.get("model") or _model(), "usage": usage}
 
     raise AIExtractError(f"The AI service rejected the request (HTTP {last_status}). Check ANTHROPIC_MODEL in Render → Environment.", 502)
+
+
+def _openai_configured() -> bool:
+    return bool(settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY"))
+
+
+def call_openai_fallback(resource: str, filename: str, kind: str, raw_content: bytes | None, text_blocks: list[dict] | None = None) -> dict:
+    """Second-opinion reader, tried only after call_claude has already failed
+    (including its own transient-error retries above). Claude stays the
+    primary reader for every file — it is what this whole module is built
+    and tuned around — but a single-provider reader has no recourse when
+    that one provider has a bad minute (rate limit, outage, or a Render
+    free-tier OOM restart mid-request, all seen in production). OpenAI's
+    Chat Completions endpoint genuinely supports PDF file input (unlike
+    Groq or LLM.kiwi, whose chat APIs are text-only) and the same
+    structured-output JSON-schema contract used for Claude, so it is a
+    real fallback for this task — not just a second text-completion call
+    that would have to guess at a document it can't actually see, which for
+    numbers an accountant will act on would be worse than no fallback."""
+    if not _openai_configured():
+        raise AIExtractError("OpenAI fallback is not configured (OPENAI_API_KEY not set).", 503)
+    from openai import OpenAI
+    schema = build_schema(resource)
+    prompt = build_prompt(resource, filename)
+    if kind == "pdf" and raw_content is not None:
+        content_parts = [
+            {"type": "file", "file": {"filename": filename,
+                                       "file_data": "data:application/pdf;base64," + base64.standard_b64encode(raw_content).decode("ascii")}},
+            {"type": "text", "text": prompt},
+        ]
+    else:
+        file_text = "\n\n".join(b.get("text", "") for b in (text_blocks or []) if b.get("type") == "text")
+        content_parts = [{"type": "text", "text": (file_text + "\n\n" + prompt) if file_text else prompt}]
+    client = OpenAI(api_key=settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY"))
+    try:
+        resp = client.chat.completions.create(
+            model=settings.OPENAI_MODEL,
+            messages=[{"role": "user", "content": content_parts}],
+            max_tokens=MAX_OUTPUT_TOKENS,
+            response_format={"type": "json_schema", "json_schema": {"name": "extraction", "schema": schema, "strict": True}},
+        )
+    except Exception:
+        logger.warning("OpenAI fallback request failed", exc_info=True)
+        raise AIExtractError("The OpenAI fallback could not process this file either.", 502)
+    text_out = (resp.choices[0].message.content or "") if resp.choices else ""
+    try:
+        data = _parse_json_text(text_out)
+    except Exception:
+        logger.warning("Could not parse OpenAI JSON reply: %s", text_out[:500])
+        raise AIExtractError("The OpenAI fallback returned an unreadable answer for this file.", 502)
+    usage = {}
+    if getattr(resp, "usage", None):
+        usage = {"input_tokens": resp.usage.prompt_tokens, "output_tokens": resp.usage.completion_tokens}
+    return {"data": data, "model": resp.model or settings.OPENAI_MODEL, "usage": usage, "provider": "openai"}
 
 
 def split_pdf(content: bytes, chunk_size: int) -> list[bytes]:
@@ -506,15 +578,30 @@ def extract_pdf_chunked(resource: str, filename: str, content: bytes, total_page
         try:
             result = call_claude(resource, chunk_filename, [block])
         except AIExtractError as e:
-            all_warnings.append(f"Pages {page_from}-{page_to}: could not be read ({e}).")
-            continue
+            if _openai_configured():
+                try:
+                    result = call_openai_fallback(resource, chunk_filename, "pdf", chunk_bytes)
+                except AIExtractError as e2:
+                    all_warnings.append(f"Pages {page_from}-{page_to}: could not be read (Claude: {e}; OpenAI fallback: {e2}).")
+                    continue
+            else:
+                all_warnings.append(f"Pages {page_from}-{page_to}: could not be read ({e}).")
+                continue
         rows, warnings = clean_rows(resource, result["data"])
         all_rows.extend(rows)
         all_warnings.extend(f"Pages {page_from}-{page_to}: {w}" for w in warnings)
         model_used = result["model"]
         any_ok = True
     if not any_ok:
-        raise AIExtractError("The AI reader could not process any part of this large PDF.", 502)
+        # Surface what actually went wrong on each part instead of a generic
+        # message — the per-chunk reasons were already collected in
+        # all_warnings above but were being discarded here, leaving the
+        # person with no way to tell a transient rate-limit from a real
+        # auth/config problem without server log access. Show up to 3; if
+        # every chunk failed the same way (the common case — one bad key,
+        # one rate limit), one reason is usually all there is anyway.
+        reasons = "; ".join(all_warnings[:3]) if all_warnings else "no further detail was returned"
+        raise AIExtractError(f"The AI reader could not process any part of this large PDF. {reasons}", 502)
     all_warnings.insert(0,
         f"This {total_pages}-page PDF was too large for one pass, so it was read in {n_chunks} parts of up to "
         f"{PDF_CHUNK_PAGES} pages each. If a driver's statement happens to span a part boundary, double-check "
@@ -551,8 +638,6 @@ def clean_rows(resource: str, data: dict) -> tuple[list[dict], list[str]]:
 def extract(resource: str, kind: str, filename: str, content: bytes) -> dict:
     if resource not in RESOURCES:
         raise AIExtractError("Unknown upload type.", 400)
-    if not is_configured():
-        raise AIExtractError("The AI file reader is not configured. Set ANTHROPIC_API_KEY in Render → Environment.", 503)
     # Local, deterministic — runs regardless of what the AI call below does,
     # so a statement's Balances/Deductions/Other Pay sections are available to
     # the Universal Audit Engine (app/audit_engine.py) even though the AI
@@ -562,10 +647,41 @@ def extract(resource: str, kind: str, filename: str, content: bytes) -> dict:
     raw_text_by_stmt: dict[str, str] = {}
     pages: int | None = None
     if kind == "pdf" and resource == "statements":
-        from app.parsers.sections import split_statements_with_ids
+        from app.parsers.sections import split_statements_with_ids, statement_text_to_rows
         raw_text, pages = _extract_raw_pdf_text_and_pages(content)
         raw_text_by_stmt = split_statements_with_ids(raw_text)
+        # Recognized format (today: DataTruck.io "Driver Pay Settlement"
+        # exports) — build the rows straight from the already-split raw
+        # text, with no AI call at all: free, instant, no page ceiling, and
+        # immune to the AI reader's rate-limit/timeout/large-PDF failure
+        # modes entirely. Only a format split_statements_with_ids() can't
+        # find a statement_id in falls through to the AI reader below.
+        try:
+            det_rows = statement_text_to_rows(raw_text) if raw_text_by_stmt else None
+        except Exception:
+            logger.warning("Deterministic statement parse failed; falling back to AI", exc_info=True)
+            det_rows = None
         del raw_text
+        if det_rows:
+            rows, _warnings = clean_rows(resource, {"rows": det_rows})
+            if rows:
+                return {
+                    "headers": list(RESOURCES[resource]["fields"].keys()),
+                    "rows": rows,
+                    "note": (
+                        f"Read {len(raw_text_by_stmt)} statement(s) and found {len(rows)} row(s) "
+                        "using the built-in statement reader — no AI needed for this format."
+                    ),
+                    "rawTextByStatement": raw_text_by_stmt,
+                    # Same shape as the AI path's "ai" key (used=True there) so
+                    # existing frontend code that reads parsed.ai.warnings never
+                    # breaks on this response — used=False is how the frontend
+                    # tells the two apart to show accurate copy ("built-in
+                    # reader" vs "read by Claude AI").
+                    "ai": {"used": False, "model": None, "warnings": [], "truncated": False},
+                }
+    if not is_configured():
+        raise AIExtractError("The AI file reader is not configured. Set ANTHROPIC_API_KEY in Render → Environment.", 503)
     if kind == "pdf":
         if pages is None:
             pages = pdf_page_count(content)
@@ -604,7 +720,16 @@ def extract(resource: str, kind: str, filename: str, content: bytes) -> dict:
             blocks, truncated = build_content(kind, content)
     else:
         blocks, truncated = build_content(kind, content, pages=pages)
-    result = call_claude(resource, filename, blocks)
+    try:
+        result = call_claude(resource, filename, blocks)
+    except AIExtractError as e:
+        if _openai_configured():
+            try:
+                result = call_openai_fallback(resource, filename, kind, content if kind == "pdf" else None, blocks)
+            except AIExtractError:
+                raise e  # surface Claude's original, more specific reason — not the fallback's generic one
+        else:
+            raise
     # `blocks` holds the base64 copy of the whole file (≈1.33x its size for a
     # PDF) and is the single largest buffer in this request — it's done its
     # job once Claude has replied, so drop it (and the original bytes) before

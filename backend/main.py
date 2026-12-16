@@ -23,6 +23,21 @@ if settings.SECRET_KEY == "change-me":  # noqa: S105 — comparing against the k
         "in Render → Environment before starting this service — this is required for "
         "auth tokens to be unforgeable. Refusing to start with the default."
     )
+# Security audit (2026-12): the python-jose version this app uses has an
+# unpatched upstream bug (CVE-2026-120459) where its HMAC key handling
+# accepts a zero-length secret — meaning if SECRET_KEY were ever blank
+# (empty env var, typo in Render, etc.) ANY signature, including an empty
+# one, would verify as valid and every account — SUPER_ADMIN included —
+# could be impersonated with no credentials at all. The "change-me" check
+# above doesn't catch an empty string, so it's checked separately here.
+# Also reject anything short enough to be brute-forceable (HS256 signatures
+# are only as strong as the key signing them).
+if not settings.SECRET_KEY or len(settings.SECRET_KEY) < 32:
+    raise RuntimeError(
+        "SECRET_KEY is missing or too short (minimum 32 characters). Set a real, "
+        "random SECRET_KEY in Render → Environment before starting this service — "
+        "this is required for auth tokens to be unforgeable. Refusing to start."
+    )
 
 Base.metadata.create_all(bind=engine)
 

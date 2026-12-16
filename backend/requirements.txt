@@ -1,24 +1,54 @@
-fastapi==0.109.2
+# Bumped from 0.109.2 (security audit, 2026-12): that version pins an old
+# starlette with several since-patched CVEs (DoS and memory-exhaustion issues
+# in request/multipart handling — directly relevant here since every
+# statement/Excel upload goes through Starlette's request body parsing on a
+# Render instance that has already hit OOM once under load). Pinned to the
+# current latest (pulls a fully-patched starlette) — no FastAPI code in this
+# app uses anything deprecated in that range; full test suite passes unchanged.
+fastapi==0.168.1
 uvicorn[standard]==0.27.1
-sqlalchemy==2.0.27
+# Bumped from 2.0.27 (security audit, 2026-12): that version has a known
+# incompatibility with newer Python (3.13) typing internals that can crash
+# at import time; 2.0.59 is the latest 2.0.x patch (same major API, no code
+# changes needed) and fixes it, along with other bugfixes since 2.0.27.
+sqlalchemy==2.0.59
 alembic==1.13.1
 psycopg2-binary==2.9.9
 passlib==1.7.4
 bcrypt==4.0.1
-python-jose[cryptography]==3.3.0
+# Bumped from 3.3.0 (security audit, 2026-12): patches two CVEs in JWT
+# handling (PYSEC-2024-232/233 — a crafted token could trigger a decompression
+# bomb / algorithm-confusion issue during verification). This app only ever
+# issues and checks HS256 tokens (see app/auth.py), so the EC-signature-timing
+# issue sometimes raised against this library's `ecdsa` dependency doesn't
+# apply to any code path actually used here.
+python-jose[cryptography]==3.5.0
 # Was pinned at 0.0.7 — that version is vulnerable to CVE-2024-53981 (high
 # severity, CVSS 7.5): a malformed multipart/form-data boundary in a request
 # to any file-upload endpoint (e.g. Upload Center's xlsx/pdf import) can stall
 # the whole ASGI event loop, denial-of-service-ing every tenant on this one
-# process/worker. Fixed upstream in 0.0.18 — pinned there (not the newest
-# release) to stay a minimal, low-risk bump off a known-bad version.
-python-multipart==0.0.18
-pydantic==2.6.1
-pydantic-settings==2.2.1
+# process/worker. Fixed upstream in 0.0.18. Bumped further to 0.0.34 (security
+# audit, 2026-12) — several more parsing-DoS CVEs were fixed in versions
+# after 0.0.18, all on the same file-upload code path this app's import
+# endpoints depend on.
+python-multipart==0.0.34
+# Bumped from 2.6.1/2.2.1 (security audit, 2026-12) alongside the fastapi
+# bump above — no code changes needed, these stay within pydantic 2.x.
+pydantic==2.10.6
+pydantic-settings==2.7.1
 openpyxl==3.1.2
 reportlab==4.1.0
-pdfplumber==0.11.4
-pypdf==5.1.0  # splits an oversized PDF into page-range parts for ai_extract.py's chunked reader
+# Bumped from 0.11.4 (security audit, 2026-12): pulls in a patched
+# pdfminer-six (the earlier pin had known parsing-crash/ReDoS-class CVEs
+# reachable by any untrusted PDF a tenant uploads).
+pdfplumber==0.11.11
+# Bumped from 5.1.0 (security audit, 2026-12): that version carries roughly
+# two dozen since-patched CVEs (malformed-PDF parsing crashes and a few
+# memory-exhaustion paths) — all directly reachable here since every
+# statement PDF a tenant uploads is untrusted input passed straight into
+# this library (split_pdf() below, and pdf_page_count()/raw-text extraction
+# in ai_extract.py). 7.4.0 is the current patched release.
+pypdf==7.4.0  # splits an oversized PDF into page-range parts for ai_extract.py's chunked reader
 openai==1.54.4
 # Pinned: httpx 0.28+ dropped the `proxies` argument that openai==1.54.4's
 # internal client still passes, causing "Client.__init__() got an unexpected

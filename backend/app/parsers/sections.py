@@ -379,3 +379,132 @@ def parse_statement_text(raw_text: str) -> ParsedSections:
             result.unmatched.append(leftover.raw)
 
     return result
+
+
+# ───── Deterministic row generation for the "statements" AI-import resource ─────
+#
+# ai_extract.RESOURCES["statements"] defines the row shape the Upload Center's
+# commit flow (driver matching, pending-approval queue, Universal Audit
+# Engine) already understands — normally produced by sending the PDF to
+# Claude. For a recognized format (today: DataTruck.io "Driver Pay
+# Settlement" exports — the only format split_statements_with_ids() can find
+# a statement_id in), every row can instead be produced here, for free, with
+# no API call and no page-count ceiling, using the SAME parse_statement_text()
+# the Audit Engine already relies on. ai_extract.extract() tries this first
+# and only falls through to Claude if it returns nothing (format not
+# recognized, or truly empty).
+
+_LOAD_ID_RE = re.compile(r"\b([A-Z]{1,6}-?\d{4,}(?:-\d+)?)\b")
+_DATE_RE = re.compile(r"\b(\d{1,2}/\d{1,2}/\d{4})\b")
+_DOLLAR_RE = re.compile(r"\$\s?([\d,]+\.\d{2})")
+_PERCENT_RE = re.compile(r"\b(\d{1,3})\s?%")
+_PLAIN_NUM_RE = re.compile(r"(?<![\d.$])(\d{1,3}(?:,\d{3})*\.\d+|\d{1,3}(?:,\d{3})*)(?![\d.%])")
+
+# Trailing "Quantity   Rate   Total amount" cluster that parse_statement_text
+# folds into a deduction/other-pay row's raw text alongside its description —
+# stripped for the cleaner "label" field here since the amount is already
+# carried separately in its own field.
+_TRAILING_ROW_NUMBERS_RE = re.compile(
+    r"\s+[\d,]+(?:\.\d+)?\s+\$[\d,]+\.\d{2}\s+\(?\$?[\d,]+\.\d{2}\)?\s*$"
+)
+
+
+def _mmddyyyy_to_iso(value: str) -> str:
+    try:
+        m, d, y = value.strip().split("/")
+        return f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+    except Exception:
+        return ""
+
+
+_CID_ARTIFACT_RE = re.compile(r"\(cid:\d+\)")  # unmapped-glyph marker pdftotext/pdfplumber emits for a ligature the font's subset didn't map (e.g. "ti" in some words) — never real statement text
+
+
+def _clean_label(raw: str) -> str:
+    cleaned = _CID_ARTIFACT_RE.sub("", raw)
+    cleaned = _TRAILING_ROW_NUMBERS_RE.sub("", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or re.sub(r"\s+", " ", raw.strip())
+
+
+def _parse_earnings_line(raw: str, pay: float) -> dict:
+    """Best-effort sub-parse of one Earnings row's merged text into
+    load_id/miles/gross/rate — never raises; any field it can't confidently
+    find is left "" (same zero-fabrication rule as the AI reader), the row
+    is still emitted with at least its pay amount."""
+    out = {"load_id": "", "miles": "", "gross": "", "rate": ""}
+    m = _LOAD_ID_RE.search(raw)
+    if m:
+        out["load_id"] = m.group(1)
+    pct = _PERCENT_RE.search(raw)
+    dollars = [d.replace(",", "") for d in _DOLLAR_RE.findall(raw)]
+    pay_str = f"{pay:.2f}"
+    if pct:
+        out["rate"] = pct.group(1)
+        # Variant A ("Load gross | Rate% | Empty miles | Total amount"): the
+        # first dollar figure on the line is the load's gross revenue, as
+        # long as it isn't itself the trailing pay amount (a single-dollar
+        # line with no separate gross figure printed).
+        other_dollars = [d for d in dollars if d != pay_str]
+        if other_dollars:
+            out["gross"] = other_dollars[0]
+    # Miles: prefer a plain (non-$, non-%) decimal number — on both observed
+    # layouts ("Empty miles" alone, or "Loaded/Empty/Total miles") the LAST
+    # such number on the line is the one closest to the trailing pay figure;
+    # for the 3-miles-column layout that's "Total miles", the most useful of
+    # the three for an audit cross-check. Dollar amounts and percentages are
+    # stripped first (not just skipped) — a dollar figure like "$7,500.00"
+    # contains a sub-run ("500.00") that _PLAIN_NUM_RE could otherwise match
+    # on its own once the regex engine steps past the comma, which silently
+    # mistook a load's gross revenue for its mileage.
+    scrubbed = _PERCENT_RE.sub(" ", _DOLLAR_RE.sub(" ", raw))
+    nums = _PLAIN_NUM_RE.findall(scrubbed)
+    if nums:
+        out["miles"] = nums[-1].replace(",", "")
+    return out
+
+
+def statement_text_to_rows(full_text: str) -> list[dict] | None:
+    """Turns a combined DataTruck.io-style export's raw text directly into
+    the ai_extract "statements" resource's row shape (row_kind/driver_name/
+    period_start/stmt_id/load_id/miles/gross/rate/pay/label/amount) — no AI
+    call. Returns None if the text doesn't contain any statement this module
+    can identify (split_statements_with_ids found nothing), so the caller
+    knows to fall back to the AI reader for an unrecognized format."""
+    by_id = split_statements_with_ids(full_text)
+    if not by_id:
+        return None
+    rows: list[dict] = []
+    for stmt_id, chunk in by_id.items():
+        parsed = parse_statement_text(chunk)
+        header = parsed.header
+        driver_name = header.get("driver_name", "")
+        period_start = _mmddyyyy_to_iso(header.get("period_start", ""))
+        sid = header.get("statement_id") or stmt_id
+        for ln in parsed.earnings:
+            if ln.amount is None:
+                continue
+            sub = _parse_earnings_line(ln.raw, ln.amount)
+            rows.append({
+                "row_kind": "load", "driver_name": driver_name, "period_start": period_start,
+                "stmt_id": sid, "load_id": sub["load_id"], "miles": sub["miles"],
+                "gross": sub["gross"], "rate": sub["rate"], "pay": f"{ln.amount:.2f}",
+                "label": "", "amount": "",
+            })
+        for ln in parsed.deductions:
+            if ln.amount is None:
+                continue
+            rows.append({
+                "row_kind": "deduction", "driver_name": driver_name, "period_start": period_start,
+                "stmt_id": sid, "load_id": "", "miles": "", "gross": "", "rate": "", "pay": "",
+                "label": _clean_label(ln.raw), "amount": f"{ln.amount:.2f}",
+            })
+        for ln in parsed.other_pay:
+            if ln.amount is None:
+                continue
+            rows.append({
+                "row_kind": "other_pay", "driver_name": driver_name, "period_start": period_start,
+                "stmt_id": sid, "load_id": "", "miles": "", "gross": "", "rate": "", "pay": "",
+                "label": _clean_label(ln.raw), "amount": f"{ln.amount:.2f}",
+            })
+    return rows or None
