@@ -88,6 +88,9 @@ def test_unexplained_escrow_change_shows_up_as_an_open_alert(client):
 
 
 def test_resolving_the_alert_drops_it_from_the_open_count(client):
+    # §5.6 maker-checker: resolving a finding now needs propose (one admin)
+    # + approve (a DIFFERENT admin) — a single admin can no longer close it
+    # alone via the old single-step PATCH.
     h = _auth(client)
     client.put("/api/policy/escrow", headers=h, json={
         "target_amount": 1000.0, "weekly_deduction_amount": 200.0, "enabled": True,
@@ -96,10 +99,30 @@ def test_resolving_the_alert_drops_it_from_the_open_count(client):
     _parse(client, h, "ST-WK2", _statement_raw("ST-WK2", "850.00"))
     alerts = client.get("/api/policy/alerts?status=OPEN", headers=h).json()
     r6 = next(a for a in alerts if a["ruleCode"] == "R6_ESCROW_TREND")
-    resp = client.patch(f"/api/policy/alerts/{r6['id']}", headers=h, json={
-        "status": "RESOLVED", "accountant_response": "Confirmed with driver, truck swap mid-week.",
+
+    from tests.conftest import unique_email
+    email_b = unique_email("secondadmin")
+    inv = client.post("/api/auth/invite", headers=h, json={
+        "email": email_b, "fullName": "Second Admin", "temp_password": "StrongPass123", "role": "COMPANY_ADMIN",
     })
-    assert resp.status_code == 200, resp.text
+    assert inv.status_code == 200, inv.text
+    tok_b = client.post("/api/auth/login", json={"email": email_b, "password": "StrongPass123"}).json()["access_token"]
+    h_b = {"Authorization": f"Bearer {tok_b}"}
+
+    proposed = client.post(f"/api/policy/alerts/{r6['id']}/propose-resolution", headers=h, json={
+        "proposed_resolution": "Confirmed with driver, truck swap mid-week.",
+    })
+    assert proposed.status_code == 200, proposed.text
+    assert proposed.json()["status"] == "PENDING_RESOLUTION"
+
+    # The proposer themselves cannot approve their own proposal.
+    self_approve = client.post(f"/api/policy/alerts/{r6['id']}/approve-resolution", headers=h)
+    assert self_approve.status_code == 403
+
+    approved = client.post(f"/api/policy/alerts/{r6['id']}/approve-resolution", headers=h_b)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "RESOLVED"
+
     row = client.get("/api/audit/driver-balances", headers=h).json()["rows"][0]
     assert row["openAlertCount"] == 0
 

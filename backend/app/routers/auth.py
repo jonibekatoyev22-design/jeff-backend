@@ -292,6 +292,8 @@ def suspend_user(user_id: int, db: Session = Depends(get_db), admin: models.User
     if user.id == admin.id:
         raise HTTPException(status_code=400, detail="You cannot suspend your own account")
     user.is_active = False
+    from app import governance   # local import: avoids a circular import at module load
+    governance.raise_offboarding_alert(db, user, admin.id)   # §5.11 — suspension itself is never blocked by pending work
     auth.log_audit(db, user.tenant_id, admin.id, "SYSTEM", "User suspended", {"email": user.email})
     db.commit()
     db.refresh(user)

@@ -38,10 +38,10 @@ pydantic==2.10.6
 pydantic-settings==2.7.1
 openpyxl==3.1.2
 reportlab==4.1.0
-# Bumped from 0.11.4 (security audit, 2026-12): pulls in a patched
+# Bumped from 0.11.4 (security audit, 2026-12; 0.11.9 not newer — 0.11.10+ needs Pillow 12+/13 which has no Python 3.11 build): pulls in a patched
 # pdfminer-six (the earlier pin had known parsing-crash/ReDoS-class CVEs
 # reachable by any untrusted PDF a tenant uploads).
-pdfplumber==0.11.11
+pdfplumber==0.11.9
 # Bumped from 5.1.0 (security audit, 2026-12): that version carries roughly
 # two dozen since-patched CVEs (malformed-PDF parsing crashes and a few
 # memory-exhaustion paths) — all directly reachable here since every

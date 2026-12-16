@@ -5,7 +5,7 @@ from sqlalchemy import text
 from app.config import settings
 from app.database import engine, Base
 from app import models_policy  # noqa: F401 — registers the Policy-schema tables with Base.metadata
-from app.routers import auth, data, files, ai, policy, audit
+from app.routers import auth, data, files, ai, policy, audit, evidence, drivers, payments, settlements, roster, fleet
 
 logger = logging.getLogger("jeff.migrate")
 logging.basicConfig(level=logging.INFO)
@@ -62,6 +62,23 @@ _MIGRATIONS = [
     "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS delta FLOAT",
     "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS source_refs JSON",
     "ALTER TABLE tenant_data ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1",
+    # §5.6/§5.7 governance layer (2026-12): maker-checker resolution + severity
+    # downgrade fields on an existing, already-live audit_alerts table —
+    # create_all() alone would never add these to a table Render's Postgres
+    # already has from an earlier deploy, so they're migrated explicitly here.
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS proposed_resolution TEXT",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS proposed_by INTEGER",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS proposed_at TIMESTAMP",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS proposed_evidence_ids JSON",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS pending_severity_downgrade_to VARCHAR",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS pending_severity_downgrade_reason TEXT",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS pending_severity_downgrade_by INTEGER",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS pending_severity_downgrade_at TIMESTAMP",
+    # §5.13 APPROVED_AWAITING_PAYMENT support
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS requires_payment BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS payment_confirmed_by INTEGER",
+    "ALTER TABLE audit_alerts ADD COLUMN IF NOT EXISTS payment_confirmed_at TIMESTAMP",
 ]
 
 def _migrate():
@@ -96,6 +113,37 @@ app.include_router(files.router)
 app.include_router(ai.router)
 app.include_router(policy.router)
 app.include_router(audit.router)
+app.include_router(evidence.router)
+app.include_router(drivers.router)
+app.include_router(payments.router)
+app.include_router(settlements.router)
+app.include_router(roster.router)
+app.include_router(fleet.router)
+
+# Global request-size guard (2026-12 security audit): every individual
+# upload endpoint (evidence, xlsx/pdf import) already enforces its own
+# ~15MB cap on the bytes it actually reads, but nothing previously stopped
+# an oversized request from reaching ANY endpoint in the first place — a
+# cheap, app-wide denial-of-service vector (e.g. a multi-GB body aimed at a
+# small JSON endpoint, tying up a worker before any route-level check runs).
+# This rejects on the Content-Length header alone, before a single byte of
+# the body is read, for every request across the whole API. It's a
+# complement to — not a replacement for — the per-endpoint checks below,
+# which still apply (and still matter for chunked requests with no
+# Content-Length header, which this can't see).
+_MAX_REQUEST_BYTES = 25 * 1024 * 1024   # 25MB — above the largest single-field cap (15MB) plus JSON/multipart overhead
+
+@app.middleware("http")
+async def max_request_size(request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_REQUEST_BYTES:
+                from fastapi.responses import JSONResponse
+                return JSONResponse(status_code=413, content={"detail": "Request body too large"})
+        except ValueError:
+            pass
+    return await call_next(request)
 
 # Baseline browser-security headers on every response. None of these change
 # what the API returns — they only tell the BROWSER to be stricter about how

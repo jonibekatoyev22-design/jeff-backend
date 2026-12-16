@@ -19,7 +19,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -624,9 +624,9 @@ async def import_ai(
 # structure, then persists it to statement_raw_sections so the Audit Engine
 # (Phase 3) never has to re-parse raw text — it only ever reads this structure.
 class ParseSectionsRequest(BaseModel):
-    statement_id: str
+    statement_id: str = Field(max_length=100)
     raw_text: str
-    driver_id: str | None = None
+    driver_id: str | None = Field(default=None, max_length=100)
     gross: float | None = None
     run_audit: bool = False
 
@@ -667,6 +667,18 @@ def parse_sections(
         structured_json={"header": out["header"], "sectionTotals": out["section_totals"]},
     ))
     db.commit()
+
+    # §5.1: append this statement's Balances to the driver's append-only
+    # balance history (and register an unseen driver as PENDING, §5.3).
+    if body.driver_id:
+        from app.governance import record_balances
+        hdr = out["header"] or {}
+        ps, pe = hdr.get("period_start"), hdr.get("period_end")
+        record_balances(
+            db, user.tenant_id, body.driver_id, body.statement_id,
+            f"{ps}..{pe}" if ps and pe else (ps or pe),
+            out["balances"], hdr.get("driver_name"),
+        )
 
     alerts_out = None
     if body.run_audit:

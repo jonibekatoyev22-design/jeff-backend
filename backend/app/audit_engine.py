@@ -20,6 +20,7 @@
 # conflated — a charge appearing in Balances is not "the same charge, just
 # also recorded as owed", it is a structurally different kind of fact.
 #
+# NOTE: R2/R3/R4 now run from an imported weekly roster (app/roster.py). The note below is kept for R8/R9.
 # Honesty note on scope — rules from the Knowledge Base NOT yet implemented,
 # and why: R2 (per-mile CPM check) and R3 (lease/odometer cross-check) need a
 # per-period odometer/mileage roster import this codebase doesn't have yet.
@@ -339,6 +340,92 @@ def run_audit_for_statement(db: Session, tenant_id: str, statement_id: str, driv
                         f"and whether there's a backing document — then it can be added to the whitelist.",
                         None, l.get("amount"), "LOW", period, ref(section_type),
                     ))
+
+    # ── R12 — Unexplained balance change (§5.1/§5.5). Escrow is judged by R6
+    # (against its configured weekly deduction + target), so it's excluded
+    # here to avoid double-flagging. Every other balance type that moved
+    # since the last statement on file is flagged — the system never invents
+    # a reason; a human has to respond. Loan-type INCREASES are the highest
+    # priority (§5.5: a rising loan always needs confirmation, there's no
+    # "expected" increase). ──
+    if driver_id:
+        moved = db.query(mp.DriverBalanceHistory).filter(
+            mp.DriverBalanceHistory.tenant_id == tenant_id,
+            mp.DriverBalanceHistory.driver_id == driver_id,
+            mp.DriverBalanceHistory.statement_id == statement_id,
+            mp.DriverBalanceHistory.delta.isnot(None),
+            mp.DriverBalanceHistory.balance_type != "escrow",
+        ).order_by(mp.DriverBalanceHistory.id.asc()).all()
+        latest_by_type = {}
+        for h in moved:
+            latest_by_type[h.balance_type] = h   # latest revision wins
+        for btype, h in latest_by_type.items():
+            if abs(h.delta) <= 0.005:
+                continue
+            is_loan = "loan" in btype
+            sev = "HIGH" if (is_loan and h.delta > 0) else ("MEDIUM" if h.delta > 0 else "LOW")
+            gap_note = (" Note: there are missing weeks between this statement and the previous one on file, "
+                        "so this change may span more than one week — no weekly figure was estimated."
+                        if h.spans_gap else "")
+            new_alerts.append(_mk_alert(
+                db, tenant_id, statement_id, driver_id,
+                "R12_UNEXPLAINED_BALANCE_CHANGE",
+                f"Balance '{btype}' changed by {h.delta:+.2f} — needs an explanation",
+                f"The '{btype}' balance went from {h.previous_amount:.2f} to {h.amount:.2f} "
+                f"({h.delta:+.2f}) since the previous statement on file. No explanation has been recorded.{gap_note}",
+                h.previous_amount, h.amount, sev, period, ref("balances"),
+            ))
+
+    # ── R2 / R3 / R4 — roster-based checks (per-mile rate, lease miles vs odometer, truck payment
+    # and its STOP/START/swap proration). Only runs when a roster for this statement's week has been
+    # imported; without one these checks simply could not run (never reported as "all clear"). ──
+    from app import roster as _roster
+    new_alerts.extend(_roster.roster_findings(db, tenant_id, statement_id, driver_id, header,
+                                              sections.get("deductions") or [], _mk_alert))
+
+    # ── R8 — fleet-ledger ↔ statement: every ledger row tagged for this batch must be a Deductions (charge) /
+    # Other Pay (refund) line, never only inside Balances. Runs only when a ledger for this week was imported. ──
+    from app import fleet as _fleet
+    new_alerts.extend(_fleet.fleet_findings(db, tenant_id, statement_id, driver_id, header, sections, _mk_alert))
+
+    # Don't re-raise a finding a human has already moved past: if an identical
+    # finding (same rule, driver, title and amount) already exists in any
+    # non-OPEN state for this statement (PENDING_RESOLUTION, APPROVED_AWAITING_PAYMENT,
+    # EXPLAINED, RESOLVED), the new twin is dropped — otherwise every re-audit
+    # would silently undo the maker-checker work already done on it.
+    kept = []
+    for a in new_alerts:
+        twin = db.query(mp.AuditAlert).filter(
+            mp.AuditAlert.tenant_id == tenant_id, mp.AuditAlert.statement_id == statement_id,
+            mp.AuditAlert.rule_code == a.rule_code, mp.AuditAlert.driver_id == a.driver_id,
+            mp.AuditAlert.title == a.title, mp.AuditAlert.status != "OPEN",
+        ).all()
+        if any(((t.actual_value is None and a.actual_value is None) or
+                (t.actual_value is not None and a.actual_value is not None and abs(t.actual_value - a.actual_value) < 0.005))
+               for t in twin):
+            db.expunge(a)
+        else:
+            kept.append(a)
+    new_alerts = kept
+
+    # §5.13: a statement already marked PAID stays PAID — its original payment
+    # record is never touched. If the re-check still finds problems, a
+    # separate ADJUSTMENT_REQUIRED finding is added next to it.
+    paid = db.query(mp.StatementPayment).filter(
+        mp.StatementPayment.tenant_id == tenant_id, mp.StatementPayment.statement_id == statement_id).first()
+    if paid and new_alerts:
+        already = db.query(mp.AuditAlert).filter(
+            mp.AuditAlert.tenant_id == tenant_id, mp.AuditAlert.statement_id == statement_id,
+            mp.AuditAlert.rule_code == "ADJUSTMENT_REQUIRED", mp.AuditAlert.status != "OPEN").first()
+        if not already:
+            new_alerts.append(_mk_alert(
+                db, tenant_id, statement_id, driver_id, "ADJUSTMENT_REQUIRED",
+                "Statement was already PAID — re-check found issues that need an adjustment decision",
+                f"This statement was marked PAID on {paid.paid_at:%Y-%m-%d}. That payment record is unchanged. "
+                f"The re-check raised {len(new_alerts)} finding(s); each needs a separate adjustment decision "
+                f"(an adjustment is not the same thing as the original payment having been wrong).",
+                None, None, "HIGH", period, [{"document": statement_id, "location": "payment"}],
+            ))
 
     db.commit()
     for a in new_alerts:
