@@ -89,6 +89,28 @@ def test_no_ledger_for_week_means_check_does_not_run(client):
     assert _run(client, h, "F-X", _stmt("F-X", balances=[10.0])) == []
 
 
+def test_reconcile_rows_are_grouped_by_driver_statement_not_raw_import_order(client):
+    h = _owner(client)
+    # Import order deliberately puts the alphabetically-later driver's row first,
+    # with an unmatched party in between — the report should come back grouped by
+    # the driver/statement each row reconciles against (unmatched last), not in
+    # this raw spreadsheet row order.
+    imp = _imp(client, h, _xlsx([
+        _row("A", "ZBRAVO DRIVER", ch=100.0),
+        _row("B", "UNKNOWN PARTY", ch=50.0),
+        _row("C", "ABERNATHY DRIVER", ch=25.0),
+    ])).json()
+    _run(client, h, "F-Z", _stmt("F-Z", name="ZBRAVO DRIVER", deductions=[("one", 100.0)]), driver="drv-z")
+    _run(client, h, "F-A", _stmt("F-A", name="ABERNATHY DRIVER", deductions=[("one", 25.0)]), driver="drv-a")
+    rep = client.get(f"/api/fleet/{imp['id']}/reconcile", headers=h).json()
+    assert [r["driverName"] for r in rep["rows"]] == ["ABERNATHY DRIVER", "ZBRAVO DRIVER", None]
+    # Each matched row carries the statement id it was traced into, so the UI can
+    # link straight to that statement instead of making the accountant search for it.
+    by_driver = {r["driverName"]: r for r in rep["rows"] if r["driverName"]}
+    assert by_driver["ABERNATHY DRIVER"]["statementId"] == "F-A"
+    assert by_driver["ZBRAVO DRIVER"]["statementId"] == "F-Z"
+
+
 def test_alias_confirmation_links_a_different_spelling_and_report(client):
     h = _owner(client)
     imp = _imp(client, h, _xlsx([_row("A", "BAHATI T TADEE", ch=90.0)])).json()
@@ -124,3 +146,41 @@ def test_import_security_revisions_and_isolation(client):
     with zipfile.ZipFile(big, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("a.bin", b"\0" * (90 * 1024 * 1024))
     assert _imp(client, h, big.getvalue()).status_code == 400
+
+
+def test_unmatched_party_can_be_marked_non_driver_and_is_remembered_next_week(client):
+    h = _owner(client)
+    imp = _imp(client, h, _xlsx([_row("A", "GULZAT ZHUSSUPOVA", ch=90.0)])).json()
+    rep = client.get(f"/api/fleet/{imp['id']}/reconcile", headers=h).json()
+    assert rep["summary"] == {"DRIVER_NOT_MATCHED": 1}
+    # a note is required — nothing is recorded unexplained
+    assert client.post("/api/fleet/parties", headers=h, json={"partyName": "GULZAT ZHUSSUPOVA"}).status_code == 400
+    r = client.post("/api/fleet/parties", headers=h, json={"partyName": "GULZAT ZHUSSUPOVA", "note": "Claims/ops staff, not a driver"})
+    assert r.status_code == 200 and r.json()["partyKey"]
+    rep2 = client.get(f"/api/fleet/{imp['id']}/reconcile", headers=h).json()
+    assert rep2["summary"] == {"NOT_A_DRIVER": 1}
+    assert rep2["rows"][0]["note"] == "Claims/ops staff, not a driver"
+    # a later week's batch with the same party recognizes it automatically, no re-asking
+    imp2 = _imp(client, h, _xlsx([_row("B", "Zhussupova, Gulzat", ch=10.0, applied="DT # 58")], sheet="DT # 58 || 1130-12062026"), week="2026-11-30").json()
+    rep3 = client.get(f"/api/fleet/{imp2['id']}/reconcile", headers=h).json()
+    assert rep3["summary"] == {"NOT_A_DRIVER": 1}
+    # admin can list and remove the note, sending it back to needing review
+    assert len(client.get("/api/fleet/parties", headers=h).json()) == 1
+    note_id = r.json()["id"]
+    assert client.delete(f"/api/fleet/parties/{note_id}", headers=h).status_code == 200
+    rep4 = client.get(f"/api/fleet/{imp['id']}/reconcile", headers=h).json()
+    assert rep4["summary"] == {"DRIVER_NOT_MATCHED": 1}
+
+
+def test_party_notes_are_admin_only_and_tenant_isolated(client):
+    h = _owner(client)
+    user = _invite(client, h, "USER")
+    assert client.post("/api/fleet/parties", headers=user, json={"partyName": "X", "note": "ok"}).status_code == 403
+    r = client.post("/api/fleet/parties", headers=h, json={"partyName": "BROKER CO", "note": "A broker, never a driver"})
+    assert r.status_code == 200
+    long_note = "x" * 301
+    assert client.post("/api/fleet/parties", headers=h, json={"partyName": "Y", "note": long_note}).status_code == 400
+    h2 = _second_tenant_header(client, h)
+    assert client.get("/api/fleet/parties", headers=h2).json() == []
+    assert client.delete(f"/api/fleet/parties/{r.json()['id']}", headers=h2).status_code == 404
+    assert client.delete(f"/api/fleet/parties/{r.json()['id']}", headers=user).status_code == 403

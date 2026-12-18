@@ -68,8 +68,17 @@ class ChatRequest(BaseModel):
 def _providers():
     """Returns an ordered list of (label, client_kwargs, model) for every
     provider that has a key configured, in the order they should be tried.
-    AI_PROVIDER forces one; otherwise the two genuinely-free providers (Groq,
-    then LLM.kiwi) are preferred over OpenAI, which is pay-as-you-go."""
+    Default order prefers the two genuinely-free providers (Groq, then
+    LLM.kiwi) over the pay-as-you-go ones (Anthropic, OpenAI).
+
+    AI_PROVIDER only picks which one goes FIRST — it does not exclude the
+    others. A forced provider whose account has run out of credit, is
+    rate-limited, or is briefly down would otherwise fail every single chat
+    request with no recourse, even though other configured, working keys
+    were sitting right there unused. complete() below already tries each
+    entry in order and only raises once every one of them has failed, so
+    putting the rest after the forced choice costs nothing when the forced
+    one works and saves the feature when it doesn't."""
     groq_key = settings.GROQ_API_KEY or os.environ.get("GROQ_API_KEY")
     kiwi_key = settings.KIWI_API_KEY or os.environ.get("KIWI_API_KEY")
     anthropic_key = settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY")
@@ -79,16 +88,13 @@ def _providers():
     anthropic_ = ("anthropic", dict(api_key=anthropic_key, base_url="https://api.anthropic.com/v1/"), settings.ANTHROPIC_MODEL) if anthropic_key else None
     openai_ = ("openai", dict(api_key=openai_key), settings.OPENAI_MODEL) if openai_key else None
 
-    forced = (settings.AI_PROVIDER or "").strip().lower()
-    if forced == "groq":
-        return [p for p in [groq] if p]
-    if forced == "kiwi":
-        return [p for p in [kiwi] if p]
-    if forced == "anthropic":
-        return [p for p in [anthropic_] if p]
-    if forced == "openai":
-        return [p for p in [openai_] if p]
-    return [p for p in [groq, kiwi, anthropic_, openai_] if p]
+    ordered = [p for p in [groq, kiwi, anthropic_, openai_] if p]
+    forced = (settings.AI_PROVIDER or os.environ.get("AI_PROVIDER") or "").strip().lower()
+    if forced:
+        primary = next((p for p in ordered if p[0] == forced), None)
+        if primary:
+            ordered = [primary] + [p for p in ordered if p[0] != forced]
+    return ordered
 
 
 def complete(system_prompt: str, user_message: str, *, max_tokens: int = 2000, temperature: float = 0.2) -> dict:

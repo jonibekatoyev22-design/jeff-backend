@@ -258,16 +258,32 @@ def reconcile(db, tenant_id, batch):
         for r, st in classify_rows(mine, keys, stmts[sid][2]):
             status[r.id] = (st, sid)
     names = sorted({h.get("driver_name") for _d, h, _s in stmts.values() if h.get("driver_name")})
+    notes = {n.party_key: n for n in db.query(mp.FleetPartyNote).filter(mp.FleetPartyNote.tenant_id == tenant_id).all()}
     for r in rows:
+        note = None
         if r.applied_kind != "BATCH":
             st, sid, sug = "NOT_THIS_BATCH", None, []
         elif r.id in status:
             st, sid = status[r.id]
             sug = []
+        elif r.party_key in notes:
+            st, sid, sug, note = "NOT_A_DRIVER", None, [], notes[r.party_key].note
         else:
             st, sid = "DRIVER_NOT_MATCHED", None
             k = r.party_key
             sug = [n for sc, n in sorted(((SequenceMatcher(None, k, normalize_name(n)).ratio(), n) for n in names), reverse=True)[:3] if sc >= 0.75]
-        out.append({"rowNo": r.row_no, "wo": r.wo_raw, "party": r.party_name, "charge": r.charge, "refund": r.refund,
-                    "payMethod": r.pay_method, "applied": r.applied_raw, "status": st, "statementId": sid, "suggestions": sug})
+        # The driver whose statement this row is reconciled against (when matched),
+        # so the report can be grouped by driver/statement instead of raw spreadsheet
+        # row order, and the UI can link straight to that statement — "where does
+        # this fleet charge actually show up" was the whole point of this page, and
+        # raw import order made that answer harder to find than it needed to be.
+        driver_name = stmts[sid][1].get("driver_name") if sid and sid in stmts else None
+        out.append({"rowNo": r.row_no, "wo": r.wo_raw, "party": r.party_name, "partyKey": r.party_key, "charge": r.charge, "refund": r.refund,
+                    "payMethod": r.pay_method, "applied": r.applied_raw, "status": st, "statementId": sid, "driverName": driver_name,
+                    "suggestions": sug, "note": note})
+    # Group by the driver this row reconciles against (unmatched/other-batch rows —
+    # which have no driver_name — sort after all matched ones, by their raw party
+    # name so they're at least grouped with each other); row_no as a stable tiebreak
+    # within the same driver.
+    out.sort(key=lambda x: (x["driverName"] is None, (x["driverName"] or x["party"] or "").lower(), x["rowNo"]))
     return out

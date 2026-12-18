@@ -71,3 +71,91 @@ def test_audit_engine_can_still_request_a_smaller_cap_explicitly(monkeypatch):
     sig = inspect.signature(complete)
     assert sig.parameters["max_tokens"].default == 2000
     assert "max_tokens" in sig.parameters  # still overridable by keyword
+
+
+def test_forced_provider_falls_back_to_others_instead_of_hard_failing(client, monkeypatch):
+    """A forced AI_PROVIDER whose account is out of credit (or briefly down)
+    must not take the whole chat feature down with it when another
+    configured provider is right there and working."""
+    monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
+    monkeypatch.setenv("AI_PROVIDER", "groq")
+
+    calls = []
+
+    def fake_create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("insufficient_quota")  # simulates the forced provider's credit being out
+        choice = MagicMock()
+        choice.message.content = "Fallback answer"
+        resp = MagicMock()
+        resp.choices = [choice]
+        return resp
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.base_url = kwargs.get("base_url")
+            self.chat = MagicMock()
+            self.chat.completions.create = fake_create
+
+    register_and_login(client, as_owner=True)
+    with patch("openai.OpenAI", FakeClient):
+        r = client.post("/api/ai/chat", json={"message": "salom", "context": "test"})
+
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Fallback answer"
+    assert r.json()["provider"] == "openai"
+    assert len(calls) == 2   # the forced (failed) provider was tried first, then the fallback
+
+
+def test_forced_provider_is_tried_first_when_it_works(client, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
+    monkeypatch.setenv("AI_PROVIDER", "openai")
+
+    seen_base_urls = []
+
+    def fake_create(**kwargs):
+        choice = MagicMock()
+        choice.message.content = "ok"
+        resp = MagicMock()
+        resp.choices = [choice]
+        return resp
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            seen_base_urls.append(kwargs.get("base_url"))
+            self.chat = MagicMock()
+            self.chat.completions.create = fake_create
+
+    register_and_login(client, as_owner=True)
+    with patch("openai.OpenAI", FakeClient):
+        r = client.post("/api/ai/chat", json={"message": "salom", "context": "test"})
+
+    assert r.status_code == 200 and r.json()["provider"] == "openai"
+    assert seen_base_urls[0] is None   # OpenAI's own client config has no base_url override — tried first, succeeded
+
+
+def test_unknown_forced_provider_name_falls_back_to_default_order(client, monkeypatch):
+    """A typo or stale value in AI_PROVIDER (e.g. a provider that was never
+    configured) must not disable the feature — it's simply ignored."""
+    monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setenv("AI_PROVIDER", "some-typo")
+
+    def fake_create(**kwargs):
+        choice = MagicMock()
+        choice.message.content = "ok"
+        resp = MagicMock()
+        resp.choices = [choice]
+        return resp
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.chat = MagicMock()
+            self.chat.completions.create = fake_create
+
+    register_and_login(client, as_owner=True)
+    with patch("openai.OpenAI", FakeClient):
+        r = client.post("/api/ai/chat", json={"message": "salom", "context": "test"})
+    assert r.status_code == 200 and r.json()["provider"] == "groq"

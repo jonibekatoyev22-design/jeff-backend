@@ -523,3 +523,18 @@ class FleetRow(Base):
     applied_kind = Column(String, nullable=False, default="NONE")   # BATCH | NEXT | NONE | OTHER
     applied_dt  = Column(Integer, nullable=True)
     note_raw    = Column(String, nullable=True)
+
+
+class FleetPartyNote(Base):
+    """§2.2 ('auditor, not a fortune-teller'): a fleet-ledger 'RESPONSIBLE PARTY' that never matches any
+    driver (an office/claims handler, a broker, a shared placeholder name) is never silently guessed at or
+    silently left unmatched forever — an admin records ONCE what it actually is, and every later week
+    recognizes the same party automatically instead of asking again."""
+    __tablename__ = "fleet_party_notes"
+    id          = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id   = Column(String, ForeignKey("tenants.id"), nullable=False, index=True)
+    party_key   = Column(String, nullable=False, index=True)
+    party_name  = Column(String, nullable=False)
+    note        = Column(String, nullable=False)
+    created_by  = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at  = Column(DateTime, default=datetime.utcnow)
